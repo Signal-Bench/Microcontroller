@@ -1,0 +1,469 @@
+# SignalBench Transport Decoding Reference
+
+This document is the byte-level decoding reference for the app side.
+
+The firmware emits a single shared frame format for all transports. Each frame has:
+
+1. An 8-byte frame header
+2. A sequence of TLVs
+3. A required `Transport Type` TLV that tells the app which transport payload follows
+
+Definitions come from [main/signalbench_stream_frame.h](C:/Users/Jason/SignalBench/main/signalbench_stream_frame.h), [main/signalbench_stream_frame.c](C:/Users/Jason/SignalBench/main/signalbench_stream_frame.c), and the transport generators in `main/`.
+
+## 1. Frame Layout
+
+Every frame starts with this 8-byte header:
+
+| Offset | Size | Name | Meaning |
+| --- | --- | --- | --- |
+| 0 | 1 | Magic 0 | Always `0x53` (`'S'`) |
+| 1 | 1 | Magic 1 | Always `0x42` (`'B'`) |
+| 2 | 1 | Version | Currently `0x01` |
+| 3 | 1 | Flags | Bitfield, see below |
+| 4 | 1 | Sequence Low | Low byte of frame sequence number |
+| 5 | 1 | Sequence High | High byte of frame sequence number |
+| 6 | 1 | TLV Length Low | Low byte of total TLV byte count |
+| 7 | 1 | TLV Length High | High byte of total TLV byte count |
+
+Header byte 3 (`Flags`) uses these bits:
+
+| Bit | Mask | Meaning |
+| --- | --- | --- |
+| 0 | `0x01` | Overflow occurred |
+| 1 | `0x02` | Data was dropped |
+
+Notes:
+
+- Sequence number is little-endian: `seq = header[4] | (header[5] << 8)`.
+- TLV length is little-endian: `tlv_len = header[6] | (header[7] << 8)`.
+- The app should verify that the packet contains exactly `8 + tlv_len` bytes.
+
+## 2. TLV Layout
+
+Every TLV uses this structure:
+
+| Offset Within TLV | Size | Name | Meaning |
+| --- | --- | --- | --- |
+| 0 | 1 | Type | TLV type ID |
+| 1 | 1 | Length | Number of bytes in the value field |
+| 2 | N | Value | TLV payload bytes |
+
+Decoder loop:
+
+1. Start at byte `8`
+2. Read `type`
+3. Read `length`
+4. Read `length` value bytes
+5. Advance by `2 + length`
+6. Stop when `tlv_len` bytes have been consumed
+
+## 3. Common TLVs
+
+### `0x01` Transport Type
+
+This TLV is required in every frame.
+
+| Value Byte | Meaning |
+| --- | --- |
+| 0 | Transport enum |
+
+Transport enum values:
+
+| Value | Transport |
+| --- | --- |
+| `0x00` | I2C |
+| `0x01` | SPI |
+| `0x02` | DIO |
+| `0x03` | CAN |
+| `0x04` | UART |
+
+Example:
+
+```text
+01 01 03
+^  ^  ^
+|  |  +-- CAN
+|  +----- Length = 1
++-------- Type = Transport Type
+```
+
+### `0x03` Overflow
+
+Present when the firmware reports dropped source bytes.
+
+| Value Byte | Meaning |
+| --- | --- |
+| 0 | Dropped-count low byte |
+| 1 | Dropped-count high byte |
+
+Little-endian decode:
+
+```text
+dropped = value[0] | (value[1] << 8)
+```
+
+Example:
+
+```text
+03 02 2C 01
+^  ^  ^  ^
+|  |  |  +-- high byte
+|  |  +----- low byte
+|  +-------- length = 2
++----------- type = Overflow
+
+dropped = 0x012C = 300
+```
+
+## 4. I2C TLVs
+
+I2C type IDs:
+
+| Type | Name |
+| --- | --- |
+| `0x10` | I2C Start |
+| `0x11` | I2C Addr |
+| `0x12` | I2C Data |
+| `0x14` | I2C Stop |
+
+### `0x10` I2C Start
+
+Length is always `0`.
+
+```text
+10 00
+```
+
+### `0x11` I2C Addr
+
+Length is always `1`.
+
+| Value Byte | Meaning |
+| --- | --- |
+| 0 | 8-bit address byte currently generated as `(addr7 << 1)` |
+
+Example:
+
+```text
+11 01 78
+```
+
+This means the firmware emitted the address byte `0x78`.
+
+### `0x12` I2C Data
+
+Length is variable.
+
+| Value Bytes | Meaning |
+| --- | --- |
+| `0..N-1` | Raw I2C data bytes |
+
+Example:
+
+```text
+12 04 AA BB CC DD
+```
+
+### `0x14` I2C Stop
+
+Length is always `0`.
+
+```text
+14 00
+```
+
+### Full I2C Example
+
+```text
+53 42 01 00 34 12 0E 00  01 01 00  10 00  11 01 78  12 04 AA BB CC DD  14 00
+```
+
+Breakdown:
+
+- `53 42`: magic
+- `01`: version
+- `00`: flags
+- `34 12`: sequence = `0x1234`
+- `0E 00`: 14 TLV bytes follow
+- `01 01 00`: transport = I2C
+- `10 00`: START
+- `11 01 78`: address byte
+- `12 04 AA BB CC DD`: 4 data bytes
+- `14 00`: STOP
+
+## 5. SPI TLVs
+
+SPI type IDs:
+
+| Type | Name |
+| --- | --- |
+| `0x20` | SPI Chip Select |
+| `0x21` | SPI Mode |
+| `0x22` | SPI Data |
+
+### `0x20` SPI Chip Select
+
+Length is always `1`.
+
+| Value Byte | Meaning |
+| --- | --- |
+| 0 | Chip-select index |
+
+Live FPGA bring-up value: `0` (`RT_CSn`).
+
+### `0x21` SPI Mode
+
+Length is always `1`.
+
+| Value Byte | Meaning |
+| --- | --- |
+| 0 | SPI mode number |
+
+Live FPGA bring-up value: `0`.
+
+### `0x22` SPI Data
+
+Length is variable.
+
+| Value Bytes | Meaning |
+| --- | --- |
+| `0..N-1` | Raw SPI payload bytes |
+
+In live FPGA bring-up mode this is one decoded ASCII line from the FPGA. The
+line terminator is not included. Firmware ignores idle fill bytes `0x00` and
+`0xFF`.
+
+### Full SPI Example
+
+```text
+53 42 01 00 01 00 17 00  01 01 01  20 01 01  21 01 02  22 10 A5 A8 AB AE B1 B4 B7 BA BD C0 C3 C6 C9 CC CF D2
+```
+
+Breakdown:
+
+- Transport = SPI
+- Chip select = `1`
+- Mode = `2`
+- Data length = `16`
+- Data bytes = `A5 A8 AB AE B1 B4 B7 BA BD C0 C3 C6 C9 CC CF D2`
+
+## 6. DIO TLVs
+
+DIO type IDs:
+
+| Type | Name |
+| --- | --- |
+| `0x30` | DIO Channel Mask |
+| `0x31` | DIO State |
+| `0x32` | DIO Pattern |
+
+### `0x30` DIO Channel Mask
+
+Length is always `1`.
+
+| Value Byte | Meaning |
+| --- | --- |
+| 0 | One-hot mask of the selected DIO channel |
+
+### `0x31` DIO State
+
+Length is always `1`.
+
+| Value Byte | Meaning |
+| --- | --- |
+| 0 | Current sampled/output state byte |
+
+### `0x32` DIO Pattern
+
+Length is always `4`.
+
+| Value Byte | Meaning |
+| --- | --- |
+| 0 | State byte |
+| 1 | Bitwise inverse of state |
+| 2 | Frame counter low byte |
+| 3 | Frame counter high byte |
+
+Current generator behavior:
+
+- `channel_mask = 1 << (frame_counter % 8)`
+- `state = channel_mask` on even frames
+- `state = ~channel_mask` on odd frames
+
+### Full DIO Example
+
+```text
+53 42 01 00 22 00 0D 00  01 01 02  30 01 04  31 01 04  32 04 04 FB 02 00
+```
+
+Breakdown:
+
+- Transport = DIO
+- Channel mask = `0x04`
+- State = `0x04`
+- Pattern bytes:
+  - `0x04` state
+  - `0xFB` inverted state
+  - `0x02 0x00` frame counter = 2
+
+## 7. CAN TLVs
+
+CAN type IDs:
+
+| Type | Name |
+| --- | --- |
+| `0x40` | CAN ID |
+| `0x41` | CAN DLC |
+| `0x42` | CAN Data |
+
+### `0x40` CAN ID
+
+Length is always `4`.
+
+| Value Byte | Meaning |
+| --- | --- |
+| 0 | CAN ID byte 0, least significant |
+| 1 | CAN ID byte 1 |
+| 2 | CAN ID byte 2 |
+| 3 | CAN ID byte 3, most significant |
+
+Decode as little-endian `uint32`.
+
+Current generator:
+
+```text
+can_id = 0x500 + (frame_counter & 0x7F)
+```
+
+### `0x41` CAN DLC
+
+Length is always `1`.
+
+| Value Byte | Meaning |
+| --- | --- |
+| 0 | DLC |
+
+Current generator value: `8`.
+
+### `0x42` CAN Data
+
+Length is currently `8`.
+
+| Value Bytes | Meaning |
+| --- | --- |
+| `0..7` | CAN payload bytes |
+
+Current generated pattern:
+
+```text
+value[i] = (frame_counter * 5) + i
+```
+
+### Full CAN Example
+
+```text
+53 42 01 00 09 00 14 00  01 01 03  40 04 09 05 00 00  41 01 08  42 08 2D 2E 2F 30 31 32 33 34
+```
+
+Breakdown:
+
+- Transport = CAN
+- CAN ID bytes = `09 05 00 00` => `0x00000509`
+- DLC = `8`
+- Data = `2D 2E 2F 30 31 32 33 34`
+
+## 8. UART TLVs
+
+UART type IDs:
+
+| Type | Name |
+| --- | --- |
+| `0x50` | UART Baud |
+| `0x51` | UART Data |
+
+### `0x50` UART Baud
+
+Length is always `4`.
+
+| Value Byte | Meaning |
+| --- | --- |
+| 0 | Baud byte 0, least significant |
+| 1 | Baud byte 1 |
+| 2 | Baud byte 2 |
+| 3 | Baud byte 3, most significant |
+
+Decode as little-endian `uint32`.
+
+Current generator value: `115200`, encoded as:
+
+```text
+00 C2 01 00
+```
+
+### `0x51` UART Data
+
+Length is variable.
+
+| Value Bytes | Meaning |
+| --- | --- |
+| `0..N-1` | ASCII UART payload |
+
+Current string pattern:
+
+```text
+UART|%06lu|CHK%02lu
+```
+
+### Full UART Example
+
+```text
+53 42 01 00 07 00 1D 00  01 01 04  50 04 00 C2 01 00  51 14 55 41 52 54 7C 30 30 30 30 30 37 7C 43 48 4B 30 37
+```
+
+Breakdown:
+
+- Transport = UART
+- Baud = `115200`
+- ASCII payload bytes decode to `UART|000007|CHK07`
+
+## 9. Decoder Expectations
+
+Recommended app-side decode flow:
+
+1. Verify at least 8 bytes are present
+2. Verify bytes `0` and `1` are `0x53 0x42`
+3. Verify byte `2` is a supported version
+4. Parse flags, sequence, and TLV length
+5. Iterate through TLVs safely
+6. Find and parse the `Transport Type` TLV first
+7. Decode the remaining TLVs according to the transport type
+8. Ignore unknown TLV types so future firmware additions do not break the app
+
+Recommended behavior on unknown data:
+
+- Reject frames with bad magic or truncated TLVs
+- Accept unknown TLV types and skip them
+- Accept extra TLVs after known ones
+- Use the transport TLV as the primary dispatch key
+
+## 10. Quick TLV Table
+
+| Type | Name | Length | Value Meaning |
+| --- | --- | --- | --- |
+| `0x01` | Transport Type | 1 | Bus enum |
+| `0x03` | Overflow | 2 | Dropped byte count, LE |
+| `0x10` | I2C Start | 0 | No value |
+| `0x11` | I2C Addr | 1 | I2C address byte |
+| `0x12` | I2C Data | Var | Raw I2C bytes |
+| `0x14` | I2C Stop | 0 | No value |
+| `0x20` | SPI Chip Select | 1 | CS index |
+| `0x21` | SPI Mode | 1 | SPI mode |
+| `0x22` | SPI Data | Var | SPI payload bytes |
+| `0x30` | DIO Channel Mask | 1 | Selected channel mask |
+| `0x31` | DIO State | 1 | DIO state byte |
+| `0x32` | DIO Pattern | 4 | State, inverted state, frame counter LE |
+| `0x40` | CAN ID | 4 | CAN ID, LE |
+| `0x41` | CAN DLC | 1 | CAN DLC |
+| `0x42` | CAN Data | Var | CAN payload bytes |
+| `0x50` | UART Baud | 4 | Baud, LE |
+| `0x51` | UART Data | Var | ASCII UART payload |

@@ -1,0 +1,204 @@
+FPGA UART Output Example Before Packaging
+=========================================
+
+This file shows what the FPGA could send over UART before any SignalBench
+transport packaging is applied, and how that same data would look once wrapped
+in the project frame format.
+
+
+1. Raw FPGA UART Payload
+------------------------
+
+Before packaging, the FPGA can emit a simple ASCII UART message:
+
+    UART|000007|CHK07
+
+As hex bytes on the UART wire, that is:
+
+    55 41 52 54 7C 30 30 30 30 30 37 7C 43 48 4B 30 37
+
+ASCII decode:
+
+    55 = U
+    41 = A
+    52 = R
+    54 = T
+    7C = |
+    30 = 0
+    30 = 0
+    30 = 0
+    30 = 0
+    30 = 0
+    37 = 7
+    7C = |
+    43 = C
+    48 = H
+    4B = K
+    30 = 0
+    37 = 7
+
+So the receiving side sees:
+
+    UART|000007|CHK07
+
+
+2. Suggested Meaning
+--------------------
+
+The fields are separated by the pipe character:
+
+    UART | 000007 | CHK07
+
+Field meanings:
+
+    UART      = message/source label
+    000007    = frame counter, decimal, zero-padded to 6 digits
+    CHK07     = simple check field
+
+The current firmware-side example pattern is:
+
+    UART|%06lu|CHK%02lu
+
+where:
+
+    first number = frame_counter
+    CHK value    = frame_counter % 97
+
+For frame_counter = 7:
+
+    frame_counter % 97 = 7
+
+so the message becomes:
+
+    UART|000007|CHK07
+
+
+3. UART Electrical/Serial Assumption
+------------------------------------
+
+The firmware example uses a baud value of 115200.
+
+A typical UART setup for this would be:
+
+    115200 baud
+    8 data bits
+    no parity
+    1 stop bit
+
+Common shorthand:
+
+    115200 8N1
+
+The raw FPGA bytes do not include a packet header, CRC, length field, or TLV
+metadata. They are just the ASCII characters transmitted over UART.
+
+
+4. Optional SignalBench Packaged Frame
+--------------------------------------
+
+Once the raw UART payload is packaged for SignalBench, it is wrapped in the
+shared transport frame format:
+
+    8-byte frame header
+    Transport Type TLV
+    UART Baud TLV
+    UART Data TLV
+
+For the same payload, with sequence number 7 and baud 115200, a complete
+packaged frame is:
+
+    53 42 01 00 07 00 1C 00  01 01 04  50 04 00 C2 01 00  51 11 55 41 52 54 7C 30 30 30 30 30 37 7C 43 48 4B 30 37
+
+
+5. Packaged Frame Breakdown
+---------------------------
+
+Header:
+
+    53 42
+
+Magic bytes. These are ASCII "SB".
+
+    01
+
+Frame format version.
+
+    00
+
+Flags. Zero means no overflow and no dropped-data flag.
+
+    07 00
+
+Sequence number, little-endian.
+
+    0x0007 = 7
+
+    1C 00
+
+Total TLV byte count, little-endian.
+
+    0x001C = 28 bytes of TLVs follow
+
+
+Transport Type TLV:
+
+    01 01 04
+
+Decode:
+
+    01 = TLV type: Transport Type
+    01 = value length: 1 byte
+    04 = transport enum: UART
+
+
+UART Baud TLV:
+
+    50 04 00 C2 01 00
+
+Decode:
+
+    50             = TLV type: UART Baud
+    04             = value length: 4 bytes
+    00 C2 01 00    = baud value, little-endian
+
+Baud decode:
+
+    0x0001C200 = 115200
+
+
+UART Data TLV:
+
+    51 11 55 41 52 54 7C 30 30 30 30 30 37 7C 43 48 4B 30 37
+
+Decode:
+
+    51 = TLV type: UART Data
+    11 = value length: 17 bytes
+
+The 17 value bytes are:
+
+    55 41 52 54 7C 30 30 30 30 30 37 7C 43 48 4B 30 37
+
+ASCII:
+
+    UART|000007|CHK07
+
+
+6. Raw Versus Packaged
+----------------------
+
+Raw FPGA UART output:
+
+    UART|000007|CHK07
+
+Raw FPGA UART bytes:
+
+    55 41 52 54 7C 30 30 30 30 30 37 7C 43 48 4B 30 37
+
+SignalBench packaged frame:
+
+    53 42 01 00 07 00 1C 00  01 01 04  50 04 00 C2 01 00  51 11 55 41 52 54 7C 30 30 30 30 30 37 7C 43 48 4B 30 37
+
+The FPGA only needs to send the raw UART bytes before packaging. The packaged
+frame is what the firmware or app-side transport layer would use after the UART
+payload has been wrapped with metadata.

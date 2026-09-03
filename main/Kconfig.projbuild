@@ -1,0 +1,156 @@
+menu "Example 'GATT SERVER' Config"
+
+    config EXAMPLE_SET_RAW_ADV_DATA
+        bool "Use raw data for advertising packets and scan response data"
+        help
+            If this config item is set, raw binary data will be used to generate advertising & scan response data.
+            This option uses the esp_ble_gap_config_adv_data_raw() and esp_ble_gap_config_scan_rsp_data_raw()
+            functions.
+
+            If this config item is unset, advertising & scan response data is provided via a higher-level
+            esp_ble_adv_data_t structure. The lower layer will generate the BLE packets. This option has higher
+            overhead at runtime.
+
+endmenu
+
+menu "SignalBench FPGA SPI Live Bring-up"
+
+    config SIGNALBENCH_SPI_LIVE_FPGA
+        bool "Use live FPGA SPI reader for the SPI transport"
+        default n
+        help
+            When enabled, selecting the SPI transport clocks real data from the
+            FPGA over SPI2 instead of emitting the old synthetic SPI pattern.
+
+    config SIGNALBENCH_FPGA_SPI_CLOCK_HZ
+        int "FPGA SPI clock frequency"
+        depends on SIGNALBENCH_SPI_LIVE_FPGA
+        range 100000 10000000
+        default 10000000
+        help
+            Starts at the board integration-guide limit of 10 MHz.
+
+    choice SIGNALBENCH_FPGA_SPI_PIN_PROFILE
+        prompt "FPGA SPI pin profile"
+        depends on SIGNALBENCH_SPI_LIVE_FPGA
+        default SIGNALBENCH_FPGA_SPI_PIN_PROFILE_BOARD
+        help
+            Select the FPGA SPI pins for the target hardware.
+
+        config SIGNALBENCH_FPGA_SPI_PIN_PROFILE_BOARD
+            bool "SignalBench board routing: SCK=10 MOSI=26 MISO=11 CS=27"
+
+        config SIGNALBENCH_FPGA_SPI_PIN_PROFILE_DEVKIT
+            bool "ESP32-H2-DevKitM-1 jumper routing: SCK=10 MOSI=12 MISO=11 CS=22"
+            depends on IDF_TARGET_ESP32H2
+            help
+                Keeps GPIO26/GPIO27 free for ESP32-H2 USB Serial/JTAG.
+
+        config SIGNALBENCH_FPGA_SPI_PIN_PROFILE_CUSTOM
+            bool "Custom GPIO numbers"
+    endchoice
+
+    config SIGNALBENCH_FPGA_SPI_SCK_GPIO
+        int "Custom FPGA SPI SCK GPIO"
+        depends on SIGNALBENCH_SPI_LIVE_FPGA && SIGNALBENCH_FPGA_SPI_PIN_PROFILE_CUSTOM
+        range 0 27
+        default 10
+
+    config SIGNALBENCH_FPGA_SPI_MOSI_GPIO
+        int "Custom FPGA SPI MOSI GPIO"
+        depends on SIGNALBENCH_SPI_LIVE_FPGA && SIGNALBENCH_FPGA_SPI_PIN_PROFILE_CUSTOM
+        range 0 27
+        default 12
+
+    config SIGNALBENCH_FPGA_SPI_MISO_GPIO
+        int "Custom FPGA SPI MISO GPIO"
+        depends on SIGNALBENCH_SPI_LIVE_FPGA && SIGNALBENCH_FPGA_SPI_PIN_PROFILE_CUSTOM
+        range 0 27
+        default 11
+
+    config SIGNALBENCH_FPGA_SPI_CSN_GPIO
+        int "Custom FPGA SPI CS GPIO"
+        depends on SIGNALBENCH_SPI_LIVE_FPGA && SIGNALBENCH_FPGA_SPI_PIN_PROFILE_CUSTOM
+        range 0 27
+        default 22
+
+    config SIGNALBENCH_FPGA_SPI_ALLOW_USB_PAD_RECLAIM
+        bool "Allow FPGA SPI to reclaim ESP32-H2 USB Serial/JTAG pads"
+        depends on SIGNALBENCH_SPI_LIVE_FPGA && IDF_TARGET_ESP32H2
+        default n
+        help
+            GPIO26 and GPIO27 are the ESP32-H2 USB D-/D+ pads. When the board
+            routes FPGA SPI over those pins, enabling this option lets firmware
+            disable the USB Serial/JTAG pad function and use them for SPI.
+            Leave this off when flashing, monitoring, or commanding the board
+            over the built-in USB COM port.
+
+    config SIGNALBENCH_FPGA_SPI_POLL_PERIOD_MS
+        int "FPGA SPI poll period in milliseconds"
+        depends on SIGNALBENCH_SPI_LIVE_FPGA
+        range 1 1000
+        default 20
+
+    config SIGNALBENCH_FPGA_SPI_READ_BYTES
+        int "Bytes clocked per FPGA SPI read"
+        depends on SIGNALBENCH_SPI_LIVE_FPGA
+        range 4 192
+        default 64
+
+    choice SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT
+        prompt "FPGA SPI console output"
+        depends on SIGNALBENCH_SPI_LIVE_FPGA
+        default SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_DECODED
+        help
+            Select what the USB/UART console prints while the FPGA SPI reader
+            is running.
+
+        config SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_DECODED
+            bool "Decoded line logs"
+            help
+                Keep the existing behavior: parse printable line data and emit
+                ESP-IDF log messages plus BLE stream frames.
+
+        config SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX
+            bool "Raw SPI RX bytes as hex"
+            help
+                Print each SPI read as hexadecimal bytes. This includes idle
+                bytes such as 00 and FF.
+
+        config SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_BINARY
+            bool "Raw SPI RX bytes as binary"
+            help
+                Write received SPI bytes directly to stdout. This is useful for
+                capture tools but can make an interactive terminal unreadable.
+    endchoice
+
+    config SIGNALBENCH_FPGA_SPI_RAW_DUMP_SKIP_CONTROL
+        bool "Skip ready/mode control SPI traffic in raw console dump mode"
+        depends on SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX || SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_BINARY
+        default y
+        help
+            When enabled, raw console dump mode does not send the optional
+            ready handshake or mode-select command before clocking SPI reads.
+
+    config SIGNALBENCH_FPGA_SPI_PARTIAL_LINE_FLUSH_MS
+        int "Partial line idle flush in milliseconds"
+        depends on SIGNALBENCH_SPI_LIVE_FPGA
+        range 1 5000
+        default 100
+
+    config SIGNALBENCH_FPGA_SPI_MAX_LINE_LEN
+        int "Maximum decoded FPGA SPI line length"
+        depends on SIGNALBENCH_SPI_LIVE_FPGA
+        range 16 220
+        default 192
+
+    config SIGNALBENCH_FPGA_SPI_REQUIRE_HANDSHAKE
+        bool "Require FPGA ready handshake before reading"
+        depends on SIGNALBENCH_SPI_LIVE_FPGA
+        default n
+        help
+            Leave this off for first wire bring-up. When off, firmware still
+            sends the ready handshake but continues reading line bytes if the
+            FPGA response is not the expected SBOK acknowledgement.
+
+endmenu
