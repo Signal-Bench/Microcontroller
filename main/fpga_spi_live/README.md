@@ -63,6 +63,17 @@ default: if the response is absent or different, firmware logs it and continues
 reading raw line bytes. Set `CONFIG_SIGNALBENCH_FPGA_SPI_REQUIRE_HANDSHAKE=y` to
 make the reader wait until the FPGA acknowledges readiness.
 
+The default SPI clock is 2 MHz. The iCE40 hard-SPI bring-up designs route the
+hard block through general-fabric pins and recommend validating at 1-2 MHz
+before increasing the clock toward the 10 MHz integration limit.
+
+On ESP32-H2, the SPI device explicitly uses `SPI_SAMPLING_POINT_PHASE_1` so
+mode-0 input is sampled on the standard rising edge. The zero-initialized
+sample-point setting delays input sampling by half a cycle, placing it on the
+same falling edge where the iCE40 changes MISO and causing intermittent
+high-bit errors. Reads run every 10 ms, giving the 64-byte reader 6.4 kB/s of
+nominal capacity and comfortable headroom over the 3 kB/s FPGA test source.
+
 Optional capture mode command:
 
 ```text
@@ -70,8 +81,10 @@ MCU -> FPGA: 53 42 4D <transport>
 FPGA -> MCU: 53 42 41 <transport>
 ```
 
-The mode ACK is logged if present but is not required for tomorrow's SPI-only
-test.
+Mode selection succeeds only when this ACK matches. Stream-only FPGA bring-up
+images ignore MOSI and therefore return `ESP_ERR_INVALID_RESPONSE`; the stream
+manager keeps the previously confirmed protocol instead of reporting that the
+requested mode was selected.
 
 For temporary bring-up, each debounced BOOT-button press advances the requested
 FPGA protocol through `I2C`, `SPI`, `DIO`, `CAN`, and `UART`. Every press sends
@@ -82,7 +95,7 @@ stream. The selected protocol is reported in the diagnostic log.
 
 Set `CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX=y` to print each SPI
 read directly to the console as hexadecimal bytes. This is a diagnostic
-bring-up setting; it emits all MISO bytes from each 64-byte read every `20 ms`,
+bring-up setting; it emits all MISO bytes from each 64-byte read every `10 ms`,
 including idle values like `00` and `FF`, and skips the optional ready/mode
 control transfers.
 

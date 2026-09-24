@@ -23,11 +23,11 @@
 #include "signalbench_stream_frame.h"
 
 #ifndef CONFIG_SIGNALBENCH_FPGA_SPI_CLOCK_HZ
-#define CONFIG_SIGNALBENCH_FPGA_SPI_CLOCK_HZ 10000000
+#define CONFIG_SIGNALBENCH_FPGA_SPI_CLOCK_HZ 2000000
 #endif
 
 #ifndef CONFIG_SIGNALBENCH_FPGA_SPI_POLL_PERIOD_MS
-#define CONFIG_SIGNALBENCH_FPGA_SPI_POLL_PERIOD_MS 20
+#define CONFIG_SIGNALBENCH_FPGA_SPI_POLL_PERIOD_MS 10
 #endif
 
 #ifndef CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES
@@ -315,7 +315,9 @@ esp_err_t sb_fpga_spi_live_init_bus(void)
         .clock_speed_hz = CONFIG_SIGNALBENCH_FPGA_SPI_CLOCK_HZ,
         .spics_io_num = SB_PIN_FPGA_SPI_CSN,
         .queue_size = 1,
-        .cs_ena_pretrans = 1,
+        // The iCE40 changes MISO on falling edges in mode 0. Sample on the
+        // standard rising edge instead of the H2 default half-cycle delay.
+        .sample_point = SPI_SAMPLING_POINT_PHASE_1,
         .cs_ena_posttrans = 1,
     };
     ESP_RETURN_ON_ERROR(spi_bus_add_device(SB_FPGA_SPI_HOST, &dev_cfg, &s_fpga_dev),
@@ -564,10 +566,12 @@ esp_err_t sb_fpga_spi_live_send_mode(sb_bus_type_t type)
 
     s_stats.mode_commands++;
     if (!(rx[0] == SB_PROTO_MAGIC_0 && rx[1] == SB_PROTO_MAGIC_1 && rx[2] == SB_PROTO_MODE_ACK && rx[3] == (uint8_t)type)) {
-        ESP_LOGW(TAG, "mode command sent for %s, optional ack not matched rx=%02X %02X %02X %02X",
+        ESP_LOGW(TAG, "mode command transmitted for %s but not acknowledged rx=%02X %02X %02X %02X",
                  sb_bus_type_to_str(type), rx[0], rx[1], rx[2], rx[3]);
+        return ESP_ERR_INVALID_RESPONSE;
     }
 
+    ESP_LOGI(TAG, "mode command acknowledged: %s", sb_bus_type_to_str(type));
     return ESP_OK;
 }
 

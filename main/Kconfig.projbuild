@@ -42,9 +42,11 @@ menu "SignalBench FPGA SPI Live Bring-up"
         int "FPGA SPI clock frequency"
         depends on SIGNALBENCH_SPI_LIVE_FPGA
         range 100000 10000000
-        default 10000000
+        default 2000000
         help
-            Starts at the board integration-guide limit of 10 MHz.
+            Defaults to 2 MHz for margin through the iCE40 hard-SPI block and
+            its general-fabric pin routing. Raise this only after validating
+            the link on the target board.
 
     choice SIGNALBENCH_FPGA_SPI_PIN_PROFILE
         prompt "FPGA SPI pin profile"
@@ -105,7 +107,10 @@ menu "SignalBench FPGA SPI Live Bring-up"
         int "FPGA SPI poll period in milliseconds"
         depends on SIGNALBENCH_SPI_LIVE_FPGA
         range 1 1000
-        default 20
+        default 10
+        help
+            A 10 ms period gives a 64-byte reader 6.4 kB/s of nominal
+            capacity, leaving headroom above the 3 kB/s FPGA test source.
 
     config SIGNALBENCH_FPGA_SPI_READ_BYTES
         int "Bytes clocked per FPGA SPI read"

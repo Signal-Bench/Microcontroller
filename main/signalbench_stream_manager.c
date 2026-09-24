@@ -147,7 +147,7 @@ esp_err_t sb_stream_manager_set_fpga_protocol(sb_bus_type_t type)
     err = sb_fpga_spi_live_send_mode(type);
 
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "failed to send mode select to FPGA over SPI (mode=%s): %s",
+        ESP_LOGW(TAG, "FPGA mode select failed (mode=%s): %s",
                  sb_bus_type_to_str(type), esp_err_to_name(err));
         return err;
     }
@@ -157,6 +157,6 @@ esp_err_t sb_stream_manager_set_fpga_protocol(sb_bus_type_t type)
 #endif
 
     s_fpga_protocol = type;
-    ESP_LOGI(TAG, "FPGA protocol command sent: %s", sb_bus_type_to_str(type));
+    ESP_LOGI(TAG, "FPGA protocol selected: %s", sb_bus_type_to_str(type));
     return err;
 }
