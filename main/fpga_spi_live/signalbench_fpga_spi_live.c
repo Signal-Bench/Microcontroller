@@ -10,6 +10,7 @@
 #include "driver/spi_master.h"
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_rom_sys.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -83,6 +84,8 @@
 #define SB_FPGA_SPI_READY_RETRY_MS 500
 #define SB_FPGA_SPI_HANDSHAKE_ATTEMPTS 5
 #define SB_FPGA_SPI_COMMAND_RX_BYTES 16
+#define SB_FPGA_SPI_COMMAND_ATTEMPTS 3
+#define SB_FPGA_SPI_COMMAND_TURNAROUND_US 20
 
 #define SB_FPGA_SPI_MODE0 0u
 #define SB_FPGA_SPI_CS_INDEX 0u
@@ -316,9 +319,7 @@ esp_err_t sb_fpga_spi_live_init_bus(void)
         .clock_speed_hz = CONFIG_SIGNALBENCH_FPGA_SPI_CLOCK_HZ,
         .spics_io_num = SB_PIN_FPGA_SPI_CSN,
         .queue_size = 1,
-        // The iCE40 changes MISO on falling edges in mode 0. Sample on the
-        // standard rising edge instead of the H2 default half-cycle delay.
-        .sample_point = SPI_SAMPLING_POINT_PHASE_1,
+        .cs_ena_pretrans = 1,
         .cs_ena_posttrans = 1,
     };
     ESP_RETURN_ON_ERROR(spi_bus_add_device(SB_FPGA_SPI_HOST, &dev_cfg, &s_fpga_dev),
@@ -404,6 +405,10 @@ static esp_err_t fpga_spi_command(const uint8_t command[4], const uint8_t expect
 
     err = fpga_spi_transmit(command, command_rx, sizeof(command_rx));
     if (err == ESP_OK) {
+        // The response is prepared in fabric after the hard SPI block exposes
+        // the command's final RX byte. Give that service path time to drain
+        // RX and preload the first ACK byte before asserting CS again.
+        esp_rom_delay_us(SB_FPGA_SPI_COMMAND_TURNAROUND_US);
         memset(response, 0, SB_FPGA_SPI_COMMAND_RX_BYTES);
         err = fpga_spi_transmit(response_tx, response, SB_FPGA_SPI_COMMAND_RX_BYTES);
     }
@@ -610,14 +615,27 @@ esp_err_t sb_fpga_spi_live_send_mode(sb_bus_type_t type)
         return ESP_OK;
     }
 
-    err = fpga_spi_command(tx, expected, rx);
-    s_stats.mode_commands++;
-    if (err != ESP_OK) {
+    err = ESP_ERR_INVALID_RESPONSE;
+    for (uint32_t attempt = 0; attempt < SB_FPGA_SPI_COMMAND_ATTEMPTS; attempt++) {
+        memset(rx, 0, sizeof(rx));
+        err = fpga_spi_command(tx, expected, rx);
+        s_stats.mode_commands++;
+        if (err == ESP_OK) {
+            break;
+        }
         if (err != ESP_ERR_INVALID_RESPONSE) {
             s_stats.spi_errors++;
         }
-        ESP_LOGW(TAG, "mode command transmitted for %s but ACK was not found: %s",
-                 sb_bus_type_to_str(type), esp_err_to_name(err));
+        if (attempt + 1u < SB_FPGA_SPI_COMMAND_ATTEMPTS) {
+            vTaskDelay(SB_MS_TO_TICKS_CEIL(2));
+        }
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG,
+                 "mode command for %s failed after %u attempts: %s, rx=%02X %02X %02X %02X %02X %02X %02X %02X",
+                 sb_bus_type_to_str(type), (unsigned)SB_FPGA_SPI_COMMAND_ATTEMPTS,
+                 esp_err_to_name(err), rx[0], rx[1], rx[2], rx[3],
+                 rx[4], rx[5], rx[6], rx[7]);
         return err;
     }
 

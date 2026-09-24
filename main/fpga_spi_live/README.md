@@ -69,12 +69,11 @@ The default SPI clock is 2 MHz. The iCE40 hard-SPI bring-up designs route the
 hard block through general-fabric pins and recommend validating at 1-2 MHz
 before increasing the clock toward the 10 MHz integration limit.
 
-On ESP32-H2, the SPI device explicitly uses `SPI_SAMPLING_POINT_PHASE_1` so
-mode-0 input is sampled on the standard rising edge. The zero-initialized
-sample-point setting delays input sampling by half a cycle, placing it on the
-same falling edge where the iCE40 changes MISO and causing intermittent
-high-bit errors. Reads run every 10 ms, giving the 64-byte reader 6.4 kB/s of
-nominal capacity and comfortable headroom over the 3 kB/s FPGA test source.
+On ESP32-H2, the SPI device uses the driver's default receive sample point and
+one clock of CS setup/hold time. An explicit phase-1 override was tested and
+removed after hardware captures showed substantially more one-to-zero MISO
+errors. Reads run every 10 ms, giving the 64-byte reader 6.4 kB/s of nominal
+capacity and comfortable headroom over the 3 kB/s FPGA test source.
 
 Optional capture mode command:
 
@@ -86,6 +85,8 @@ FPGA -> MCU: 53 42 41 <transport>
 The current `spi_counter_stream` bring-up image temporarily maps `SPI` (`01`)
 to ascending printable ASCII and `DIO` (`02`) to `Hello World!`. Mode selection
 succeeds only when the matching ACK is found in the follow-up response read.
+The MCU leaves a short turnaround interval between the command and response
+transactions and retries a mode command up to three times.
 
 For temporary bring-up, each debounced BOOT-button press toggles between those
 two test patterns without changing the active ESP-side SPI stream. Replace this
