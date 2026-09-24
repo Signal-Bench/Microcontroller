@@ -185,16 +185,17 @@ static void start_advertising_if_ready(void)
     }
 }
 
-static void cycle_fpga_protocol(void)
+static void toggle_fpga_test_pattern(void)
 {
     sb_bus_type_t current = sb_stream_manager_get_fpga_protocol();
-    sb_bus_type_t next = (sb_bus_type_t)((current + 1) % SB_BUS_COUNT);
+    sb_bus_type_t next = (current == SB_BUS_SPI) ? SB_BUS_DIO : SB_BUS_SPI;
+    const char *pattern = (next == SB_BUS_DIO) ? "Hello World" : "ascending ASCII";
     esp_err_t err = sb_stream_manager_set_fpga_protocol(next);
 
     if (err == ESP_OK) {
-        ESP_LOGI(CONN_TAG, "BOOT button pressed, FPGA protocol -> %s", sb_bus_type_to_str(next));
+        ESP_LOGI(CONN_TAG, "BOOT button pressed, FPGA test pattern -> %s", pattern);
     } else {
-        ESP_LOGW(CONN_TAG, "BOOT button protocol command failed: %s", esp_err_to_name(err));
+        ESP_LOGW(CONN_TAG, "BOOT button test-pattern command failed: %s", esp_err_to_name(err));
     }
 }
 
@@ -218,7 +219,7 @@ static void boot_button_task(void *arg)
                 stable_pressed = raw_pressed;
                 state_changed_at = now;
                 if (stable_pressed) {
-                    cycle_fpga_protocol();
+                    toggle_fpga_test_pattern();
                 }
             }
         } else {
@@ -240,7 +241,7 @@ static void init_boot_button_input(void)
     };
 
     ESP_ERROR_CHECK(gpio_config(&io_conf));
-    ESP_LOGI(CONN_TAG, "BOOT button FPGA protocol cycling enabled on GPIO %d", (int)BOOT_BUTTON_GPIO);
+    ESP_LOGI(CONN_TAG, "BOOT button FPGA test-pattern toggle enabled on GPIO %d", (int)BOOT_BUTTON_GPIO);
 }
 
 static void configure_console_for_raw_dump(void)

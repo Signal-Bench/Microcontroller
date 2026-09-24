@@ -82,6 +82,7 @@
 #define SB_FPGA_SPI_STATS_LOG_MS 5000
 #define SB_FPGA_SPI_READY_RETRY_MS 500
 #define SB_FPGA_SPI_HANDSHAKE_ATTEMPTS 5
+#define SB_FPGA_SPI_COMMAND_RX_BYTES 16
 
 #define SB_FPGA_SPI_MODE0 0u
 #define SB_FPGA_SPI_CS_INDEX 0u
@@ -338,14 +339,20 @@ esp_err_t sb_fpga_spi_live_init_bus(void)
     return ESP_OK;
 }
 
-static esp_err_t fpga_spi_exchange(const uint8_t *tx_buf, uint8_t *rx_buf, size_t len)
+static esp_err_t fpga_spi_transmit(const uint8_t *tx_buf, uint8_t *rx_buf, size_t len)
 {
-    esp_err_t err;
     spi_transaction_t transaction = {
         .length = len * 8u,
         .tx_buffer = tx_buf,
         .rx_buffer = rx_buf,
     };
+
+    return spi_device_polling_transmit(s_fpga_dev, &transaction);
+}
+
+static esp_err_t fpga_spi_exchange(const uint8_t *tx_buf, uint8_t *rx_buf, size_t len)
+{
+    esp_err_t err;
 
     err = sb_fpga_spi_live_init_bus();
     if (err != ESP_OK) {
@@ -358,7 +365,7 @@ static esp_err_t fpga_spi_exchange(const uint8_t *tx_buf, uint8_t *rx_buf, size_
         }
     }
 
-    err = spi_device_polling_transmit(s_fpga_dev, &transaction);
+    err = fpga_spi_transmit(tx_buf, rx_buf, len);
 
     if (s_spi_mutex != NULL) {
         xSemaphoreGive(s_spi_mutex);
@@ -367,12 +374,50 @@ static esp_err_t fpga_spi_exchange(const uint8_t *tx_buf, uint8_t *rx_buf, size_
     return err;
 }
 
-static bool response_is_ready_ack(const uint8_t *rx)
+static bool buffer_contains(const uint8_t *buf, size_t buf_len, const uint8_t *expected, size_t expected_len)
 {
-    return rx[0] == SB_PROTO_MAGIC_0 &&
-           rx[1] == SB_PROTO_MAGIC_1 &&
-           rx[2] == SB_PROTO_READY_OK_0 &&
-           rx[3] == SB_PROTO_READY_OK_1;
+    if (expected_len == 0 || expected_len > buf_len) {
+        return false;
+    }
+
+    for (size_t offset = 0; offset <= buf_len - expected_len; offset++) {
+        if (memcmp(&buf[offset], expected, expected_len) == 0) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static esp_err_t fpga_spi_command(const uint8_t command[4], const uint8_t expected[4], uint8_t *response)
+{
+    uint8_t command_rx[4] = {0};
+    uint8_t response_tx[SB_FPGA_SPI_COMMAND_RX_BYTES] = {0};
+    esp_err_t err = sb_fpga_spi_live_init_bus();
+
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (s_spi_mutex != NULL && xSemaphoreTake(s_spi_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+
+    err = fpga_spi_transmit(command, command_rx, sizeof(command_rx));
+    if (err == ESP_OK) {
+        memset(response, 0, SB_FPGA_SPI_COMMAND_RX_BYTES);
+        err = fpga_spi_transmit(response_tx, response, SB_FPGA_SPI_COMMAND_RX_BYTES);
+    }
+
+    if (s_spi_mutex != NULL) {
+        xSemaphoreGive(s_spi_mutex);
+    }
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    return buffer_contains(response, SB_FPGA_SPI_COMMAND_RX_BYTES, expected, 4)
+               ? ESP_OK
+               : ESP_ERR_INVALID_RESPONSE;
 }
 
 static esp_err_t run_ready_handshake(void)
@@ -383,31 +428,32 @@ static esp_err_t run_ready_handshake(void)
         SB_PROTO_READY_0,
         SB_PROTO_READY_1,
     };
-    uint8_t rx[sizeof(tx)] = {0};
+    const uint8_t expected[4] = {
+        SB_PROTO_MAGIC_0,
+        SB_PROTO_MAGIC_1,
+        SB_PROTO_READY_OK_0,
+        SB_PROTO_READY_OK_1,
+    };
+    uint8_t rx[SB_FPGA_SPI_COMMAND_RX_BYTES] = {0};
     esp_err_t err = ESP_OK;
 
     for (uint32_t attempt = 0; attempt < SB_FPGA_SPI_HANDSHAKE_ATTEMPTS; attempt++) {
         memset(rx, 0, sizeof(rx));
-        err = fpga_spi_exchange(tx, rx, sizeof(rx));
+        err = fpga_spi_command(tx, expected, rx);
         s_stats.handshake_attempts++;
         if (err != ESP_OK) {
-            s_stats.spi_errors++;
+            if (err != ESP_ERR_INVALID_RESPONSE) {
+                s_stats.spi_errors++;
+            }
             s_stats.handshake_failures++;
-            ESP_LOGW(TAG, "ready handshake SPI error: %s", esp_err_to_name(err));
+            ESP_LOGW(TAG, "ready handshake failed: %s", esp_err_to_name(err));
             vTaskDelay(SB_MS_TO_TICKS_CEIL(20));
             continue;
         }
 
-        if (response_is_ready_ack(rx)) {
-            s_ready_ok = true;
-            ESP_LOGI(TAG, "FPGA ready handshake accepted");
-            return ESP_OK;
-        }
-
-        s_stats.handshake_failures++;
-        ESP_LOGW(TAG, "ready handshake unexpected rx=%02X %02X %02X %02X",
-                 rx[0], rx[1], rx[2], rx[3]);
-        vTaskDelay(SB_MS_TO_TICKS_CEIL(20));
+        s_ready_ok = true;
+        ESP_LOGI(TAG, "FPGA ready handshake accepted");
+        return ESP_OK;
     }
 
     s_ready_ok = false;
@@ -548,7 +594,13 @@ esp_err_t sb_fpga_spi_live_send_mode(sb_bus_type_t type)
         SB_PROTO_MODE_CMD,
         (uint8_t)type,
     };
-    uint8_t rx[sizeof(tx)] = {0};
+    const uint8_t expected[4] = {
+        SB_PROTO_MAGIC_0,
+        SB_PROTO_MAGIC_1,
+        SB_PROTO_MODE_ACK,
+        (uint8_t)type,
+    };
+    uint8_t rx[SB_FPGA_SPI_COMMAND_RX_BYTES] = {0};
     esp_err_t err;
 
     if (!sb_bus_type_is_valid(type)) {
@@ -558,17 +610,15 @@ esp_err_t sb_fpga_spi_live_send_mode(sb_bus_type_t type)
         return ESP_OK;
     }
 
-    err = fpga_spi_exchange(tx, rx, sizeof(rx));
-    if (err != ESP_OK) {
-        s_stats.spi_errors++;
-        return err;
-    }
-
+    err = fpga_spi_command(tx, expected, rx);
     s_stats.mode_commands++;
-    if (!(rx[0] == SB_PROTO_MAGIC_0 && rx[1] == SB_PROTO_MAGIC_1 && rx[2] == SB_PROTO_MODE_ACK && rx[3] == (uint8_t)type)) {
-        ESP_LOGW(TAG, "mode command transmitted for %s but not acknowledged rx=%02X %02X %02X %02X",
-                 sb_bus_type_to_str(type), rx[0], rx[1], rx[2], rx[3]);
-        return ESP_ERR_INVALID_RESPONSE;
+    if (err != ESP_OK) {
+        if (err != ESP_ERR_INVALID_RESPONSE) {
+            s_stats.spi_errors++;
+        }
+        ESP_LOGW(TAG, "mode command transmitted for %s but ACK was not found: %s",
+                 sb_bus_type_to_str(type), esp_err_to_name(err));
+        return err;
     }
 
     ESP_LOGI(TAG, "mode command acknowledged: %s", sb_bus_type_to_str(type));

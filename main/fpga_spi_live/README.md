@@ -51,7 +51,9 @@ Idle fill bytes are ignored:
 - `0x00`
 - `0xFF`
 
-The MCU performs an explicit ready handshake before reading:
+The MCU performs an explicit ready handshake before reading. Commands and
+responses use separate SPI transactions because the slave cannot answer a byte
+before it has received it:
 
 ```text
 MCU -> FPGA: 53 42 A5 5A
@@ -81,15 +83,14 @@ MCU -> FPGA: 53 42 4D <transport>
 FPGA -> MCU: 53 42 41 <transport>
 ```
 
-Mode selection succeeds only when this ACK matches. Stream-only FPGA bring-up
-images ignore MOSI and therefore return `ESP_ERR_INVALID_RESPONSE`; the stream
-manager keeps the previously confirmed protocol instead of reporting that the
-requested mode was selected.
+The current `spi_counter_stream` bring-up image temporarily maps `SPI` (`01`)
+to ascending printable ASCII and `DIO` (`02`) to `Hello World!`. Mode selection
+succeeds only when the matching ACK is found in the follow-up response read.
 
-For temporary bring-up, each debounced BOOT-button press advances the requested
-FPGA protocol through `I2C`, `SPI`, `DIO`, `CAN`, and `UART`. Every press sends
-`53 42 4D <transport>` over FPGA SPI without changing the active ESP-side
-stream. The selected protocol is reported in the diagnostic log.
+For temporary bring-up, each debounced BOOT-button press toggles between those
+two test patterns without changing the active ESP-side SPI stream. Replace this
+hook with the production five-protocol selector when those capture engines are
+implemented in the FPGA.
 
 ## Raw Console Dump
 
