@@ -1,7 +1,5 @@
 #include "signalbench_stream_manager.h"
 
-#include <strings.h>
-
 #include "esp_log.h"
 #include "sdkconfig.h"
 
@@ -23,10 +21,10 @@
 #include "signalbench_stream_uart.h"
 
 static const char *TAG = "SB_STREAM_MGR";
-static const char *SB_ACTIVE_TRANSPORT_VARIABLE_NAME = "SB_ACTIVE_TRANSPORT";
 
 static const sb_stream_driver_t *s_drivers[SB_BUS_COUNT];
 static sb_bus_type_t s_active = SB_BUS_SPI;
+static sb_bus_type_t s_fpga_protocol = SB_BUS_SPI;
 static bool s_initialized;
 static bool s_enabled = true;
 static sb_stream_output_t s_output;
@@ -46,24 +44,6 @@ const char *sb_bus_type_to_str(sb_bus_type_t type)
 bool sb_bus_type_is_valid(sb_bus_type_t type)
 {
     return (type >= SB_BUS_I2C) && (type < SB_BUS_COUNT);
-}
-
-bool sb_bus_type_from_str(const char *name, sb_bus_type_t *type)
-{
-    sb_bus_type_t candidate;
-
-    if (name == NULL || type == NULL) {
-        return false;
-    }
-
-    for (candidate = SB_BUS_I2C; candidate < SB_BUS_COUNT; candidate++) {
-        if (strcasecmp(name, sb_bus_type_to_str(candidate)) == 0) {
-            *type = candidate;
-            return true;
-        }
-    }
-
-    return false;
 }
 
 void sb_stream_manager_init(const sb_stream_output_t *output)
@@ -91,7 +71,7 @@ void sb_stream_manager_init(const sb_stream_output_t *output)
     if (s_drivers[s_active] != NULL && s_drivers[s_active]->set_enable != NULL) {
         s_drivers[s_active]->set_enable(s_enabled);
     }
-    sb_stream_manager_send_mode_to_fpga(s_active);
+    (void)sb_stream_manager_set_fpga_protocol(s_active);
 
     s_initialized = true;
     ESP_LOGI(TAG, "initialized, active=%s", sb_bus_type_to_str(s_active));
@@ -124,20 +104,9 @@ esp_err_t sb_stream_manager_select(sb_bus_type_t type)
         s_drivers[s_active]->set_enable(s_enabled);
     }
 
-    sb_stream_manager_send_mode_to_fpga(type);
+    (void)sb_stream_manager_set_fpga_protocol(type);
     ESP_LOGI(TAG, "active stream selected: %s", sb_bus_type_to_str(type));
     return ESP_OK;
-}
-
-esp_err_t sb_stream_manager_select_by_name(const char *name)
-{
-    sb_bus_type_t type;
-
-    if (!sb_bus_type_from_str(name, &type)) {
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    return sb_stream_manager_select(type);
 }
 
 sb_bus_type_t sb_stream_manager_get_active(void)
@@ -150,9 +119,9 @@ const char *sb_stream_manager_get_active_name(void)
     return sb_bus_type_to_str(s_active);
 }
 
-const char *sb_stream_manager_get_active_variable_name(void)
+sb_bus_type_t sb_stream_manager_get_fpga_protocol(void)
 {
-    return SB_ACTIVE_TRANSPORT_VARIABLE_NAME;
+    return s_fpga_protocol;
 }
 
 void sb_stream_manager_set_enable(bool enable)
@@ -166,16 +135,28 @@ void sb_stream_manager_set_enable(bool enable)
     }
 }
 
-void sb_stream_manager_send_mode_to_fpga(sb_bus_type_t type)
+esp_err_t sb_stream_manager_set_fpga_protocol(sb_bus_type_t type)
 {
+    esp_err_t err;
+
+    if (!sb_bus_type_is_valid(type)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
 #if CONFIG_SIGNALBENCH_SPI_LIVE_FPGA
-    esp_err_t err = sb_fpga_spi_live_send_mode(type);
+    err = sb_fpga_spi_live_send_mode(type);
 
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "failed to send mode select to FPGA over SPI (mode=%s): %s",
                  sb_bus_type_to_str(type), esp_err_to_name(err));
+        return err;
     }
 #else
     ESP_LOGI(TAG, "TODO: send mode select to FPGA over control SPI (mode=%s)", sb_bus_type_to_str(type));
+    err = ESP_OK;
 #endif
+
+    s_fpga_protocol = type;
+    ESP_LOGI(TAG, "FPGA protocol command sent: %s", sb_bus_type_to_str(type));
+    return err;
 }

@@ -4,14 +4,9 @@
  * SPDX-License-Identifier: Unlicense OR CC0-1.0
  */
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include <strings.h>
-#include <ctype.h>
-#include <inttypes.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "freertos/event_groups.h"
 #include "driver/gpio.h"
 #include "esp_system.h"
 #include "esp_log.h"
@@ -36,21 +31,25 @@
 #define CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_BINARY 0
 #endif
 
+#ifndef CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_MIRROR_RAW_HEX
+#define CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_MIRROR_RAW_HEX 0
+#endif
+
 #define APP_ID_PLACEHOLDER 0
 #define DATA_CHUNK_SIZE 244
-#define COMMAND_TASK_STACK 4096
-#define COMMAND_TASK_PRIO 3
 #define BUTTON_TASK_STACK 3072
 #define BUTTON_TASK_PRIO 3
 #define BUTTON_POLL_MS 20
 #define BUTTON_DEBOUNCE_MS 40
 #define BOOT_BUTTON_GPIO GPIO_NUM_9
 #define BOOT_BUTTON_ACTIVE_LEVEL 0
+#define ADV_CONFIG_FLAG (1u << 0)
+#define SCAN_RSP_CONFIG_FLAG (1u << 1)
 
 static void esp_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param);
 static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if, esp_ble_gatts_cb_param_t *param);
-static void command_console_task(void *arg);
 static void boot_button_task(void *arg);
+static void start_advertising_if_ready(void);
 
 static const char *CONN_TAG = "CONN_DEMO";
 static const char device_name[] = "BenchTop";
@@ -76,7 +75,13 @@ static esp_ble_adv_params_t adv_params = {
 
 static uint8_t adv_raw_data[] = {
     0x02, ESP_BLE_AD_TYPE_FLAG, 0x06,
-    0x0D, ESP_BLE_AD_TYPE_NAME_CMPL, 'T', 'a', 'p', 'M', 'e', 'W', 'a', 'r', 'r', 'i', 'c', 'k',
+    0x11, ESP_BLE_AD_TYPE_128SRV_CMPL,
+    0x5A, 0xD1, 0x2B, 0x9F, 0x7C, 0x42, 0x4A, 0x3D,
+    0xB5, 0x1E, 0x88, 0x5F, 0x10, 0x00, 0x00, 0x00,
+    0x09, ESP_BLE_AD_TYPE_NAME_CMPL, 'B', 'e', 'n', 'c', 'h', 'T', 'o', 'p',
+};
+
+static uint8_t scan_rsp_raw_data[] = {
     0x02, ESP_BLE_AD_TYPE_TX_PWR, 0x09,
 };
 
@@ -93,6 +98,8 @@ static esp_gatt_if_t gatt_if_for_notify = ESP_GATT_IF_NONE;
 static uint16_t conn_id_for_notify = 0;
 static bool is_connected = false;
 static bool notify_enabled = false;
+static bool adv_data_configured = false;
+static uint8_t adv_config_done = 0;
 static uint16_t gatt_mtu = 23;
 
 static const uint16_t primary_service_uuid = ESP_GATT_UUID_PRI_SERVICE;
@@ -164,143 +171,30 @@ bool sb_ble_send_data_stream(const uint8_t *data, size_t len)
     return err == ESP_OK;
 }
 
-static char *trim_whitespace(char *text)
+static void start_advertising_if_ready(void)
 {
-    char *end;
+    esp_err_t err;
 
-    while (*text != '\0' && isspace((unsigned char)*text)) {
-        text++;
-    }
-    if (*text == '\0') {
-        return text;
+    if (adv_config_done != 0 || !adv_data_configured || is_connected) {
+        return;
     }
 
-    end = text + strlen(text) - 1;
-    while (end >= text && isspace((unsigned char)*end)) {
-        *end = '\0';
-        end--;
+    err = esp_ble_gap_start_advertising(&adv_params);
+    if (err != ESP_OK) {
+        ESP_LOGE(CONN_TAG, "start advertising failed: %s", esp_err_to_name(err));
     }
-
-    return text;
 }
 
-static void log_active_transport_variable(void)
+static void cycle_fpga_protocol(void)
 {
-    ESP_LOGI(CONN_TAG, "%s=%s",
-             sb_stream_manager_get_active_variable_name(),
-             sb_stream_manager_get_active_name());
-}
-
-static void cycle_active_transport(void)
-{
-    sb_bus_type_t current = sb_stream_manager_get_active();
+    sb_bus_type_t current = sb_stream_manager_get_fpga_protocol();
     sb_bus_type_t next = (sb_bus_type_t)((current + 1) % SB_BUS_COUNT);
+    esp_err_t err = sb_stream_manager_set_fpga_protocol(next);
 
-    if (sb_stream_manager_select(next) == ESP_OK) {
-        ESP_LOGI(CONN_TAG, "BOOT button pressed, active transport -> %s", sb_bus_type_to_str(next));
-        log_active_transport_variable();
+    if (err == ESP_OK) {
+        ESP_LOGI(CONN_TAG, "BOOT button pressed, FPGA protocol -> %s", sb_bus_type_to_str(next));
     } else {
-        ESP_LOGW(CONN_TAG, "BOOT button press ignored, failed to switch transport");
-    }
-}
-
-static void handle_transport_command(char *line)
-{
-    char *trimmed = trim_whitespace(line);
-    char *eq;
-
-    if (*trimmed == '\0') {
-        return;
-    }
-
-    if (strcasecmp(trimmed, "HELP") == 0) {
-        ESP_LOGI(CONN_TAG, "Commands: GET %s | SET %s <I2C|SPI|DIO|CAN|UART> | %s=<I2C|SPI|DIO|CAN|UART>",
-                 sb_stream_manager_get_active_variable_name(),
-                 sb_stream_manager_get_active_variable_name(),
-                 sb_stream_manager_get_active_variable_name());
-        return;
-    }
-
-    if (strncasecmp(trimmed, "GET ", 4) == 0) {
-        char *name = trim_whitespace(trimmed + 4);
-
-        if (strcasecmp(name, sb_stream_manager_get_active_variable_name()) == 0) {
-            log_active_transport_variable();
-            return;
-        }
-
-        ESP_LOGW(CONN_TAG, "Unknown variable '%s'", name);
-        return;
-    }
-
-    if (strncasecmp(trimmed, "SET ", 4) == 0) {
-        char *name = trim_whitespace(trimmed + 4);
-        char *value = name;
-
-        while (*value != '\0' && !isspace((unsigned char)*value)) {
-            value++;
-        }
-        if (*value != '\0') {
-            *value++ = '\0';
-        }
-        value = trim_whitespace(value);
-
-        if (strcasecmp(name, sb_stream_manager_get_active_variable_name()) != 0) {
-            ESP_LOGW(CONN_TAG, "Unknown variable '%s'", name);
-            return;
-        }
-
-        if (sb_stream_manager_select_by_name(value) == ESP_OK) {
-            log_active_transport_variable();
-        } else {
-            ESP_LOGW(CONN_TAG, "Unsupported transport '%s'", value);
-        }
-        return;
-    }
-
-    eq = strchr(trimmed, '=');
-    if (eq != NULL) {
-        char *name;
-        char *value;
-
-        *eq = '\0';
-        name = trim_whitespace(trimmed);
-        value = trim_whitespace(eq + 1);
-
-        if (strcasecmp(name, sb_stream_manager_get_active_variable_name()) != 0) {
-            ESP_LOGW(CONN_TAG, "Unknown variable '%s'", name);
-            return;
-        }
-
-        if (sb_stream_manager_select_by_name(value) == ESP_OK) {
-            log_active_transport_variable();
-        } else {
-            ESP_LOGW(CONN_TAG, "Unsupported transport '%s'", value);
-        }
-        return;
-    }
-
-    ESP_LOGW(CONN_TAG, "Unknown command '%s'", trimmed);
-}
-
-static void command_console_task(void *arg)
-{
-    char line[96];
-    (void)arg;
-
-    setvbuf(stdin, NULL, _IONBF, 0);
-    ESP_LOGI(CONN_TAG, "Console ready: use %s=<I2C|SPI|DIO|CAN|UART>",
-             sb_stream_manager_get_active_variable_name());
-    log_active_transport_variable();
-
-    while (1) {
-        if (fgets(line, sizeof(line), stdin) == NULL) {
-            clearerr(stdin);
-            vTaskDelay(pdMS_TO_TICKS(20));
-            continue;
-        }
-
-        handle_transport_command(line);
+        ESP_LOGW(CONN_TAG, "BOOT button protocol command failed: %s", esp_err_to_name(err));
     }
 }
 
@@ -324,7 +218,7 @@ static void boot_button_task(void *arg)
                 stable_pressed = raw_pressed;
                 state_changed_at = now;
                 if (stable_pressed) {
-                    cycle_active_transport();
+                    cycle_fpga_protocol();
                 }
             }
         } else {
@@ -346,13 +240,15 @@ static void init_boot_button_input(void)
     };
 
     ESP_ERROR_CHECK(gpio_config(&io_conf));
-    ESP_LOGI(CONN_TAG, "BOOT button transport cycling enabled on GPIO %d", (int)BOOT_BUTTON_GPIO);
+    ESP_LOGI(CONN_TAG, "BOOT button FPGA protocol cycling enabled on GPIO %d", (int)BOOT_BUTTON_GPIO);
 }
 
 static void configure_console_for_raw_dump(void)
 {
-#if CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX || CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_BINARY
+#if CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX || CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_BINARY || CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_MIRROR_RAW_HEX
     setvbuf(stdout, NULL, _IONBF, 0);
+#endif
+#if CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX || CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_BINARY
     esp_log_level_set("*", ESP_LOG_NONE);
 #endif
 }
@@ -425,10 +321,21 @@ static void app_main_original_backup(void)
         return;
     }
 
+    adv_config_done = ADV_CONFIG_FLAG | SCAN_RSP_CONFIG_FLAG;
+    adv_data_configured = false;
+
     ret = esp_ble_gap_config_adv_data_raw(adv_raw_data, sizeof(adv_raw_data));
     if (ret) {
         ESP_LOGE(CONN_TAG, "config adv data failed, error code = %x", ret);
+        adv_config_done &= (uint8_t)(~ADV_CONFIG_FLAG);
     }
+
+    ret = esp_ble_gap_config_scan_rsp_data_raw(scan_rsp_raw_data, sizeof(scan_rsp_raw_data));
+    if (ret) {
+        ESP_LOGE(CONN_TAG, "config scan response data failed, error code = %x", ret);
+        adv_config_done &= (uint8_t)(~SCAN_RSP_CONFIG_FLAG);
+    }
+    start_advertising_if_ready();
 
     sb_stream_output_t output = {
         .tx = sb_ble_send_data_stream,
@@ -438,9 +345,6 @@ static void app_main_original_backup(void)
     (void)sb_stream_manager_select(SB_BUS_SPI);
     init_boot_button_input();
 
-    if (xTaskCreate(command_console_task, "command_console_task", COMMAND_TASK_STACK, NULL, COMMAND_TASK_PRIO, NULL) != pdPASS) {
-        ESP_LOGE(CONN_TAG, "failed to create command console task");
-    }
     if (xTaskCreate(boot_button_task, "boot_button_task", BUTTON_TASK_STACK, NULL, BUTTON_TASK_PRIO, NULL) != pdPASS) {
         ESP_LOGE(CONN_TAG, "failed to create boot_button_task");
     }
@@ -457,7 +361,21 @@ static void esp_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *par
     switch (event) {
     case ESP_GAP_BLE_ADV_DATA_RAW_SET_COMPLETE_EVT:
         ESP_LOGI(CONN_TAG, "Advertising data set, status %d", param->adv_data_raw_cmpl.status);
-        esp_ble_gap_start_advertising(&adv_params);
+        if (param->adv_data_raw_cmpl.status == ESP_BT_STATUS_SUCCESS) {
+            adv_data_configured = true;
+        } else {
+            ESP_LOGE(CONN_TAG, "Advertising data config failed, status %d", param->adv_data_raw_cmpl.status);
+        }
+        adv_config_done &= (uint8_t)(~ADV_CONFIG_FLAG);
+        start_advertising_if_ready();
+        break;
+    case ESP_GAP_BLE_SCAN_RSP_DATA_RAW_SET_COMPLETE_EVT:
+        ESP_LOGI(CONN_TAG, "Scan response data set, status %d", param->scan_rsp_data_raw_cmpl.status);
+        if (param->scan_rsp_data_raw_cmpl.status != ESP_BT_STATUS_SUCCESS) {
+            ESP_LOGW(CONN_TAG, "Scan response data config failed, status %d", param->scan_rsp_data_raw_cmpl.status);
+        }
+        adv_config_done &= (uint8_t)(~SCAN_RSP_CONFIG_FLAG);
+        start_advertising_if_ready();
         break;
     case ESP_GAP_BLE_ADV_START_COMPLETE_EVT:
         if (param->adv_start_cmpl.status != ESP_BT_STATUS_SUCCESS) {
@@ -469,6 +387,7 @@ static void esp_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *par
     case ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT:
         if (param->adv_stop_cmpl.status != ESP_BT_STATUS_SUCCESS) {
             ESP_LOGE(CONN_TAG, "Advertising stop failed, status %d", param->adv_stop_cmpl.status);
+            break;
         }
         ESP_LOGI(CONN_TAG, "Advertising stop successfully");
         break;
@@ -535,7 +454,7 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                 ESP_BD_ADDR_HEX(param->disconnect.remote_bda), param->disconnect.reason);
         is_connected = false;
         notify_enabled = false;
-        esp_ble_gap_start_advertising(&adv_params);
+        start_advertising_if_ready();
         break;
     default:
         break;

@@ -58,8 +58,20 @@
 #define CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_BINARY 0
 #endif
 
+#ifndef CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_MIRROR_RAW_HEX
+#define CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_MIRROR_RAW_HEX 0
+#endif
+
 #ifndef CONFIG_SIGNALBENCH_FPGA_SPI_RAW_DUMP_SKIP_CONTROL
 #define CONFIG_SIGNALBENCH_FPGA_SPI_RAW_DUMP_SKIP_CONTROL 0
+#endif
+
+#ifndef CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS
+#define CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS 0
+#endif
+
+#ifndef CONFIG_SIGNALBENCH_FPGA_SPI_PRINT_ASCII
+#define CONFIG_SIGNALBENCH_FPGA_SPI_PRINT_ASCII 0
 #endif
 
 #define TAG "SB_FPGA_SPI"
@@ -123,6 +135,11 @@ static bool raw_console_dump_enabled(void)
 {
     return CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX ||
            CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_BINARY;
+}
+
+static bool raw_console_mirror_enabled(void)
+{
+    return CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_MIRROR_RAW_HEX;
 }
 
 static bool skip_control_traffic_for_raw_dump(void)
@@ -434,7 +451,9 @@ static void send_spi_line_frame(const uint8_t *line, size_t line_len, uint32_t d
         return;
     }
 
+#if CONFIG_SIGNALBENCH_FPGA_SPI_PRINT_ASCII
     ESP_LOGI(TAG, "line[%u]: %.*s", (unsigned)line_len, (int)line_len, (const char *)line);
+#endif
 
     sb_frame_init(&frame, SB_BUS_SPI);
     (void)sb_frame_append_tlv(&frame, SB_TLV_SPI_CHIP_SELECT, &chip_select, sizeof(chip_select),
@@ -508,7 +527,7 @@ static void dump_rx_raw_console(const uint8_t *rx_buf, size_t len)
         (void)fwrite(rx_buf, 1, len, stdout);
         fflush(stdout);
     }
-#elif CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX
+#elif CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX || CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_MIRROR_RAW_HEX
     for (size_t i = 0; i < len; i++) {
         printf("%02X%c", rx_buf[i], (i + 1u == len) ? '\n' : ' ');
     }
@@ -577,6 +596,7 @@ static bool ensure_ready_for_reads(void)
     return true;
 }
 
+#if CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS
 static void log_stats_if_due(TickType_t now, TickType_t *last_stats_log)
 {
     if ((now - *last_stats_log) < SB_MS_TO_TICKS_CEIL(SB_FPGA_SPI_STATS_LOG_MS)) {
@@ -597,13 +617,16 @@ static void log_stats_if_due(TickType_t now, TickType_t *last_stats_log)
              s_ready_ok ? "ok" : "not-acknowledged");
     *last_stats_log = now;
 }
+#endif
 
 static void fpga_spi_live_task(void *arg)
 {
     uint8_t tx_buf[CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES] = {0};
     uint8_t rx_buf[CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES] = {0};
     TickType_t last_wake = xTaskGetTickCount();
+#if CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS
     TickType_t last_stats_log = last_wake;
+#endif
     (void)arg;
 
     while (1) {
@@ -637,6 +660,9 @@ static void fpga_spi_live_task(void *arg)
             if (raw_console_dump_enabled()) {
                 dump_rx_raw_console(rx_buf, sizeof(rx_buf));
             } else {
+                if (raw_console_mirror_enabled()) {
+                    dump_rx_raw_console(rx_buf, sizeof(rx_buf));
+                }
                 process_rx_buffer(rx_buf, sizeof(rx_buf), now);
                 flush_partial_line_if_idle(now);
             }
@@ -646,9 +672,11 @@ static void fpga_spi_live_task(void *arg)
             vTaskDelay(SB_MS_TO_TICKS_CEIL(100));
         }
 
+#if CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS
         if (!raw_console_dump_enabled()) {
             log_stats_if_due(now, &last_stats_log);
         }
+#endif
         vTaskDelayUntil(&last_wake, SB_MS_TO_TICKS_CEIL(CONFIG_SIGNALBENCH_FPGA_SPI_POLL_PERIOD_MS));
     }
 }

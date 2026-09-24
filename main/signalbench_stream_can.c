@@ -3,6 +3,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
+#include "sdkconfig.h"
 
 #include "signalbench_stream_frame.h"
 
@@ -10,16 +11,24 @@
 #define CONFIG_LOG_MAXIMUM_LEVEL ESP_LOG_INFO
 #endif
 
+#ifndef CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS
+#define CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS 0
+#endif
+
 #define TAG "SB_CAN"
 #define SB_CAN_TASK_STACK 3072
 #define SB_CAN_TASK_PRIO 4
 #define SB_CAN_PERIOD_MS 100
+#if CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS
 #define SB_CAN_STATS_LOG_MS 5000
+#endif
 
 static bool s_enable = true;
 static bool s_task_live;
 static uint32_t s_frame_counter;
+#if CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS
 static uint32_t s_frames_generated;
+#endif
 static uint32_t s_frames_sent;
 static TaskHandle_t s_task_handle;
 static sb_stream_output_t s_output;
@@ -27,7 +36,9 @@ static sb_stream_output_t s_output;
 static void can_stream_task(void *arg)
 {
     TickType_t last_wake = xTaskGetTickCount();
+#if CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS
     TickType_t last_stats_log = xTaskGetTickCount();
+#endif
     (void)arg;
 
     while (1) {
@@ -35,8 +46,10 @@ static void can_stream_task(void *arg)
         uint32_t can_id = 0x500u + (s_frame_counter & 0x7Fu);
         uint8_t dlc = 8;
         uint8_t data[8];
-        TickType_t now;
         size_t i;
+#if CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS
+        TickType_t now;
+#endif
 
         if (!s_task_live) {
             s_task_handle = NULL;
@@ -59,6 +72,7 @@ static void can_stream_task(void *arg)
         (void)sb_frame_send(&frame, &s_output, &s_frames_sent, TAG);
 
         s_frame_counter++;
+#if CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS
         s_frames_generated++;
         now = xTaskGetTickCount();
         if ((now - last_stats_log) >= pdMS_TO_TICKS(SB_CAN_STATS_LOG_MS)) {
@@ -68,6 +82,7 @@ static void can_stream_task(void *arg)
                      sb_frame_output_ready(&s_output) ? 1u : 0u);
             last_stats_log = now;
         }
+#endif
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(SB_CAN_PERIOD_MS));
     }
 }
@@ -87,7 +102,9 @@ static void can_start(const sb_stream_output_t *output)
     }
 
     s_frame_counter = 0;
+#if CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS
     s_frames_generated = 0;
+#endif
     s_frames_sent = 0;
     s_task_live = true;
     if (xTaskCreate(can_stream_task, "can_stream_task", SB_CAN_TASK_STACK, NULL, SB_CAN_TASK_PRIO, &s_task_handle) != pdPASS) {

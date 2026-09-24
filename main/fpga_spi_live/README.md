@@ -73,12 +73,18 @@ FPGA -> MCU: 53 42 41 <transport>
 The mode ACK is logged if present but is not required for tomorrow's SPI-only
 test.
 
+For temporary bring-up, each debounced BOOT-button press advances the requested
+FPGA protocol through `I2C`, `SPI`, `DIO`, `CAN`, and `UART`. Every press sends
+`53 42 4D <transport>` over FPGA SPI without changing the active ESP-side
+stream. The selected protocol is reported in the diagnostic log.
+
 ## Raw Console Dump
 
 Set `CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX=y` to print each SPI
-read directly to the console as hexadecimal bytes. This is the current devkit
-bring-up setting. It emits all MISO bytes from each 64-byte read, including idle
-values like `00` and `FF`, and skips the optional ready/mode control transfers.
+read directly to the console as hexadecimal bytes. This is a diagnostic
+bring-up setting; it emits all MISO bytes from each 64-byte read every `20 ms`,
+including idle values like `00` and `FF`, and skips the optional ready/mode
+control transfers.
 
 For capture tooling, `CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_BINARY=y`
 writes the SPI RX bytes directly to stdout. Binary mode is intentionally not
@@ -97,5 +103,18 @@ The app-side decoder can continue using `TRANSPORT_DECODING_REFERENCE.md`; the
 only practical change is that `SPI Data` is now live line data instead of the old
 synthetic pattern.
 
+The production configuration uses decoded output without raw console mirroring.
+The line decoder packages SPI data into BLE notification frames without
+converting every SPI read or outgoing frame to hex. Enable
+`CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS` only when periodic statistics and
+outgoing frame hex dumps are needed during development.
+
+`CONFIG_SIGNALBENCH_FPGA_SPI_PRINT_ASCII` prints completed FPGA ASCII lines in
+decoded mode without enabling raw hex conversion, frame dumps, or statistics.
+
 When raw console dump mode is selected, the line decoder and BLE SPI frames are
 bypassed so the terminal output is just the SPI read data after app startup.
+
+Set `CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_MIRROR_RAW_HEX=y` with decoded output
+to keep BLE notification frames enabled while also printing every raw SPI RX
+read to the terminal as hexadecimal bytes.

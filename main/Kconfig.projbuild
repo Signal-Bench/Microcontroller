@@ -17,10 +17,26 @@ menu "SignalBench FPGA SPI Live Bring-up"
 
     config SIGNALBENCH_SPI_LIVE_FPGA
         bool "Use live FPGA SPI reader for the SPI transport"
-        default n
+        default y
         help
             When enabled, selecting the SPI transport clocks real data from the
             FPGA over SPI2 instead of emitting the old synthetic SPI pattern.
+
+    config SIGNALBENCH_STREAM_DIAGNOSTICS
+        bool "Enable verbose stream diagnostics"
+        default n
+        help
+            Print periodic stream statistics and outgoing frame hex dumps.
+            Leave this disabled in production to avoid the formatting and
+            console I/O cost on the transfer path.
+
+    config SIGNALBENCH_FPGA_SPI_PRINT_ASCII
+        bool "Print decoded FPGA ASCII lines"
+        depends on SIGNALBENCH_SPI_LIVE_FPGA
+        default y
+        help
+            Print each completed or idle-flushed FPGA ASCII line to the
+            terminal without enabling frame hex dumps or periodic statistics.
 
     config SIGNALBENCH_FPGA_SPI_CLOCK_HZ
         int "FPGA SPI clock frequency"
@@ -94,8 +110,11 @@ menu "SignalBench FPGA SPI Live Bring-up"
     config SIGNALBENCH_FPGA_SPI_READ_BYTES
         int "Bytes clocked per FPGA SPI read"
         depends on SIGNALBENCH_SPI_LIVE_FPGA
-        range 4 192
+        range 4 64
         default 64
+        help
+            The live reader uses SPI_DMA_DISABLED, which limits ESP32-H2 SPI
+            master transactions to 64 bytes.
 
     choice SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT
         prompt "FPGA SPI console output"
@@ -106,10 +125,10 @@ menu "SignalBench FPGA SPI Live Bring-up"
             is running.
 
         config SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_DECODED
-            bool "Decoded line logs"
+            bool "Decoded BLE stream"
             help
-                Keep the existing behavior: parse printable line data and emit
-                ESP-IDF log messages plus BLE stream frames.
+                Parse printable line data and emit BLE stream frames. Terminal
+                line logs are controlled by the decoded ASCII print option.
 
         config SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX
             bool "Raw SPI RX bytes as hex"
@@ -123,6 +142,15 @@ menu "SignalBench FPGA SPI Live Bring-up"
                 Write received SPI bytes directly to stdout. This is useful for
                 capture tools but can make an interactive terminal unreadable.
     endchoice
+
+    config SIGNALBENCH_FPGA_SPI_CONSOLE_MIRROR_RAW_HEX
+        bool "Mirror raw SPI RX bytes as hex while streaming BLE frames"
+        depends on SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_DECODED
+        default n
+        help
+            When enabled, decoded mode still packages line data into BLE stream
+            frames, and each SPI read is also printed to the console as raw
+            hexadecimal RX bytes for bring-up/debugging.
 
     config SIGNALBENCH_FPGA_SPI_RAW_DUMP_SKIP_CONTROL
         bool "Skip ready/mode control SPI traffic in raw console dump mode"

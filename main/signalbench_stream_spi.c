@@ -6,6 +6,10 @@
 #define CONFIG_SIGNALBENCH_SPI_LIVE_FPGA 0
 #endif
 
+#ifndef CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS
+#define CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS 0
+#endif
+
 #if CONFIG_SIGNALBENCH_SPI_LIVE_FPGA
 
 #include "fpga_spi_live/signalbench_fpga_spi_live.h"
@@ -31,12 +35,18 @@ const sb_stream_driver_t *sb_spi_stream_driver(void)
 #define SB_SPI_TASK_STACK 3072
 #define SB_SPI_TASK_PRIO 4
 #define SB_SPI_PERIOD_MS 75
+#define SB_SPI_PAYLOAD_LEN 16
+static const uint8_t SB_SPI_MESSAGE[] = "Hello World!";
+#if CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS
 #define SB_SPI_STATS_LOG_MS 5000
+#endif
 
 static bool s_enable = true;
 static bool s_task_live;
 static uint32_t s_frame_counter;
+#if CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS
 static uint32_t s_frames_generated;
+#endif
 static uint32_t s_frames_sent;
 static TaskHandle_t s_task_handle;
 static sb_stream_output_t s_output;
@@ -44,16 +54,20 @@ static sb_stream_output_t s_output;
 static void spi_stream_task(void *arg)
 {
     TickType_t last_wake = xTaskGetTickCount();
+#if CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS
     TickType_t last_stats_log = xTaskGetTickCount();
+#endif
     (void)arg;
 
     while (1) {
         sb_frame_ctx_t frame;
         uint8_t chip_select = (uint8_t)(s_frame_counter & 0x01u);
         uint8_t mode = (uint8_t)(s_frame_counter & 0x03u);
-        uint8_t payload[16];
-        TickType_t now;
+        uint8_t payload[SB_SPI_PAYLOAD_LEN];
         size_t i;
+#if CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS
+        TickType_t now;
+#endif
 
         if (!s_task_live) {
             s_task_handle = NULL;
@@ -66,7 +80,7 @@ static void spi_stream_task(void *arg)
         }
 
         for (i = 0; i < sizeof(payload); i++) {
-            payload[i] = (uint8_t)(0xA0u + ((s_frame_counter + (uint32_t)(i * 3u)) & 0x3Fu));
+            payload[i] = SB_SPI_MESSAGE[i % (sizeof(SB_SPI_MESSAGE) - 1u)];
         }
 
         sb_frame_init(&frame, SB_BUS_SPI);
@@ -76,6 +90,7 @@ static void spi_stream_task(void *arg)
         (void)sb_frame_send(&frame, &s_output, &s_frames_sent, TAG);
 
         s_frame_counter++;
+#if CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS
         s_frames_generated++;
         now = xTaskGetTickCount();
         if ((now - last_stats_log) >= pdMS_TO_TICKS(SB_SPI_STATS_LOG_MS)) {
@@ -85,6 +100,7 @@ static void spi_stream_task(void *arg)
                      sb_frame_output_ready(&s_output) ? 1u : 0u);
             last_stats_log = now;
         }
+#endif
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(SB_SPI_PERIOD_MS));
     }
 }
@@ -104,7 +120,9 @@ static void spi_start(const sb_stream_output_t *output)
     }
 
     s_frame_counter = 0;
+#if CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS
     s_frames_generated = 0;
+#endif
     s_frames_sent = 0;
     s_task_live = true;
     if (xTaskCreate(spi_stream_task, "spi_stream_task", SB_SPI_TASK_STACK, NULL, SB_SPI_TASK_PRIO, &s_task_handle) != pdPASS) {

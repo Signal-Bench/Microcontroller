@@ -5,6 +5,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
+#include "sdkconfig.h"
 
 #include "signalbench_stream_frame.h"
 
@@ -14,6 +15,10 @@
 
 #ifndef CONFIG_LOG_MAXIMUM_LEVEL
 #define CONFIG_LOG_MAXIMUM_LEVEL ESP_LOG_INFO
+#endif
+
+#ifndef CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS
+#define CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS 0
 #endif
 
 #define TAG "SB_I2C"
@@ -309,7 +314,9 @@ static void stream_task(void *arg)
     uint8_t pending_data[255];
     size_t pending_len = 0;
     uint32_t pending_dropped = 0;
+#if CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS
     TickType_t last_stats_log = xTaskGetTickCount();
+#endif
     TickType_t last_rx = xTaskGetTickCount();
     const TickType_t flush_idle = SB_MS_TO_TICKS_CEIL(25);
     (void)arg;
@@ -361,6 +368,7 @@ static void stream_task(void *arg)
             }
         }
 
+#if CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS
         if ((now - last_stats_log) >= SB_MS_TO_TICKS_CEIL(5000)) {
             ESP_LOGI(TAG, "stats in=%u out=%u frames=%u parse_err=%u dropped=%u fifo=%u",
                      (unsigned)s_stats.bytes_in,
@@ -371,6 +379,7 @@ static void stream_task(void *arg)
                      (unsigned)s_fifo_count);
             last_stats_log = now;
         }
+#endif
     }
 }
 

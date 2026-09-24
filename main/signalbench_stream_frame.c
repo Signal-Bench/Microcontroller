@@ -3,7 +3,15 @@
 #include <string.h>
 
 #include "esp_log.h"
+#include "sdkconfig.h"
+
+#ifndef CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS
+#define CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS 0
+#endif
+
+#if CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS
 #include "esp_log_buffer.h"
+#endif
 
 #ifndef CONFIG_LOG_MAXIMUM_LEVEL
 #define CONFIG_LOG_MAXIMUM_LEVEL ESP_LOG_INFO
@@ -13,11 +21,13 @@
 #define SB_FRAME_MAGIC_1 0x42
 #define SB_FRAME_VERSION 0x01
 
+#if CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS
 static void frame_dump_hex(const char *tag, const uint8_t *frame, size_t frame_len)
 {
     ESP_LOGI(tag, "TX frame (%u bytes)", (unsigned)frame_len);
     esp_log_buffer_hexdump_internal(tag, frame, frame_len, ESP_LOG_INFO);
 }
+#endif
 
 bool sb_frame_output_ready(const sb_stream_output_t *output)
 {
@@ -107,7 +117,9 @@ bool sb_frame_send(sb_frame_ctx_t *frame, const sb_stream_output_t *output, uint
         return true;
     }
 
+#if CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS
     frame_dump_hex(tag, frame->buf, frame->len);
+#endif
     sent_ok = output->tx(frame->buf, frame->len);
     if (sent_ok && frames_sent != NULL) {
         (*frames_sent)++;

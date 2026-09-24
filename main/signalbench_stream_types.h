@@ -13,4 +13,3 @@ typedef enum {
 
 const char *sb_bus_type_to_str(sb_bus_type_t type);
 bool sb_bus_type_is_valid(sb_bus_type_t type);
-bool sb_bus_type_from_str(const char *name, sb_bus_type_t *type);
