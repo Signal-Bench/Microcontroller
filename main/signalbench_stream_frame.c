@@ -127,7 +127,13 @@ bool sb_frame_send(sb_frame_ctx_t *frame, const sb_stream_output_t *output, uint
     if (sent_ok && frames_sent != NULL) {
         (*frames_sent)++;
     } else if (!sent_ok) {
-        ESP_LOGW(tag, "output tx callback failed");
+        // A congested BLE link refuses every retry; logging each one would
+        // flood the console and slow the caller down.
+        static uint32_t tx_fail_count;
+        if (tx_fail_count++ % 1000u == 0u) {
+            ESP_LOGW(tag, "output tx callback failed (%u times so far; BLE congested or not ready)",
+                     (unsigned)tx_fail_count);
+        }
     }
 
     frame->seq++;
