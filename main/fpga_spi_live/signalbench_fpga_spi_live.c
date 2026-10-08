@@ -22,9 +22,10 @@
 #include "signalbench_board_pins.h"
 #include "signalbench_stream_frame.h"
 #include "signalbench_fpga_spi_frame.h"
+#include "signalbench_fpga_link.h"
 
 #ifndef CONFIG_SIGNALBENCH_FPGA_SPI_CLOCK_HZ
-#define CONFIG_SIGNALBENCH_FPGA_SPI_CLOCK_HZ 1000000
+#define CONFIG_SIGNALBENCH_FPGA_SPI_CLOCK_HZ 2000000
 #endif
 
 #ifndef CONFIG_SIGNALBENCH_FPGA_SPI_POLL_PERIOD_MS
@@ -32,7 +33,11 @@
 #endif
 
 #ifndef CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES
-#define CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES 64
+#define CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES 2048
+#endif
+
+#ifndef CONFIG_SIGNALBENCH_FPGA_SPI_CHECK_COUNTER
+#define CONFIG_SIGNALBENCH_FPGA_SPI_CHECK_COUNTER 0
 #endif
 
 #ifndef CONFIG_SIGNALBENCH_FPGA_SPI_ALLOW_USB_PAD_RECLAIM
@@ -62,10 +67,16 @@
 #define SB_FPGA_SPI_TASK_PRIO 5
 #define SB_FPGA_SPI_STATS_LOG_MS 5000
 
-_Static_assert(CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES <= 64,
-               "Non-DMA SPI reads must fit the hardware buffer");
-_Static_assert(CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES <= SB_SPI_FRAME_MAX_DATA_LEN,
-               "Each SPI read must fit one complete TLV frame");
+#define SB_FPGA_SPI_READ_LEN ((size_t)CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES)
+
+// DMA reads: the ESP32-H2 GDMA moves whole 32-bit words, and the buffers come
+// from spi_bus_dma_memory_alloc(). Every read is one framed transfer, so it
+// must also hold at least an empty frame and no more than the FPGA's largest.
+_Static_assert(CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES % 4 == 0,
+               "FPGA SPI read length must be a multiple of 4 bytes for DMA");
+_Static_assert(CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES >= 32 &&
+               CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES <= SB_FPGA_LINK_MAX_READ,
+               "FPGA SPI read length must be 32..4096 bytes");
 
 #define SB_FPGA_SPI_MODE0 0u
 
@@ -83,6 +94,16 @@ typedef struct {
     uint32_t skipped_reads;
 } sb_fpga_spi_stats_t;
 
+// Payload received from the FPGA but not yet handed to the output. It points
+// into s_rx_buf, so no new SPI read may start while it is pending — which is
+// also what keeps the CPU from touching a buffer the DMA is writing.
+typedef struct {
+    const uint8_t *data;
+    size_t len;
+    size_t sent;
+    bool output_was_ready;
+} sb_fpga_spi_pending_t;
+
 static bool s_enable = true;
 static bool s_task_live;
 static bool s_spi_ready;
@@ -93,6 +114,9 @@ static sb_stream_output_t s_output;
 static sb_fpga_spi_stats_t s_stats;
 static uint16_t s_frame_sequence;
 static bool s_usb_pad_reclaim_warning_logged;
+static sb_fpga_link_t s_link;
+static uint8_t *s_tx_buf;   // DMA-capable, SB_FPGA_SPI_READ_LEN bytes
+static uint8_t *s_rx_buf;
 
 static bool raw_console_dump_enabled(void)
 {
@@ -261,9 +285,12 @@ esp_err_t sb_fpga_spi_live_init_bus(void)
         .max_transfer_sz = CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES,
         .flags = SPICOMMON_BUSFLAG_MASTER | SPICOMMON_BUSFLAG_SCLK | SPICOMMON_BUSFLAG_MOSI | SPICOMMON_BUSFLAG_MISO,
     };
-    err = spi_bus_initialize(SB_FPGA_SPI_HOST, &bus_cfg, SPI_DMA_DISABLED);
+    // DMA lifts the 64-byte CPU-buffer limit; one framed read can be up to 4 KB.
+    err = spi_bus_initialize(SB_FPGA_SPI_HOST, &bus_cfg, SPI_DMA_CH_AUTO);
     if (err == ESP_ERR_INVALID_STATE) {
-        ESP_LOGW(TAG, "SPI2 bus already initialized, adding FPGA device to existing bus");
+        ESP_LOGW(TAG, "SPI2 bus already initialized, adding FPGA device to existing bus; "
+                      "%u-byte reads need it initialized with DMA and max_transfer_sz >= %u",
+                 (unsigned)SB_FPGA_SPI_READ_LEN, (unsigned)SB_FPGA_SPI_READ_LEN);
     } else {
         ESP_RETURN_ON_ERROR(err, TAG, "failed to initialize SPI2 bus");
     }
@@ -294,15 +321,33 @@ esp_err_t sb_fpga_spi_live_init_bus(void)
     return ESP_OK;
 }
 
+// One framed read. CS stays low for the whole transfer.
+//
+// DMA safety:
+//   * Both buffers come from spi_bus_dma_memory_alloc(), which handles the
+//     chip's alignment and cache rules. ESP32-H2 has no cache in front of
+//     internal SRAM (no SOC_CACHE_INTERNAL_MEM_VIA_L1CACHE), so there is no
+//     coherency step to miss — and on chips that have one, that allocator plus
+//     the driver's own sync covers it.
+//   * SPI_TRANS_DMA_BUFFER_ALIGN_MANUAL makes the driver reject a buffer that
+//     breaks those rules (ESP_ERR_INVALID_ARG) instead of silently copying
+//     through a bounce buffer, so a mistake is loud.
+//   * spi_device_transmit() blocks until the DMA has finished; the CPU only
+//     reads rx_buf after it returns, and the task never starts a read while
+//     received payload is still pending.
+//   * Interrupt-driven, unlike polling_transmit, so a 2 KB read (~8 ms at
+//     2 MHz) sleeps the task instead of spinning the CPU.
 static esp_err_t fpga_spi_transmit(const uint8_t *tx_buf, uint8_t *rx_buf, size_t len)
 {
     spi_transaction_t transaction = {
+        .flags = SPI_TRANS_DMA_BUFFER_ALIGN_MANUAL,
         .length = len * 8u,
+        .rxlength = 0,   // same as length: full duplex
         .tx_buffer = tx_buf,
         .rx_buffer = rx_buf,
     };
 
-    return spi_device_polling_transmit(s_fpga_dev, &transaction);
+    return spi_device_transmit(s_fpga_dev, &transaction);
 }
 
 static esp_err_t fpga_spi_exchange(const uint8_t *tx_buf, uint8_t *rx_buf, size_t len)
@@ -315,7 +360,8 @@ static esp_err_t fpga_spi_exchange(const uint8_t *tx_buf, uint8_t *rx_buf, size_
         return ESP_ERR_TIMEOUT;
     }
 
-    memset(rx_buf, 0, len);
+    // No CPU write to rx_buf before the transfer: the DMA owns it until
+    // fpga_spi_transmit() returns, and a failed read is never parsed.
     err = fpga_spi_transmit(tx_buf, rx_buf, len);
     xSemaphoreGive(s_spi_mutex);
     return err;
@@ -345,42 +391,78 @@ esp_err_t sb_fpga_spi_live_send_mode(sb_bus_type_t type)
     return sb_bus_type_is_valid(type) ? ESP_ERR_NOT_SUPPORTED : ESP_ERR_INVALID_ARG;
 }
 
-static void log_rx_status_if_due(TickType_t now, TickType_t *last_stats_log,
-                                 const uint8_t *rx_buf, size_t rx_len)
+static void log_rx_status_if_due(TickType_t now, TickType_t *last_stats_log)
 {
-    char sample[3u * 8u + 1u] = {0};
-    size_t sample_len = 0;
-    const size_t preview_len = rx_len < 8u ? rx_len : 8u;
+    static uint32_t last_samples;
+    const TickType_t elapsed = now - *last_stats_log;
+    const sb_fpga_link_stats_t *ls = &s_link.stats;
 
-    if ((now - *last_stats_log) < SB_MS_TO_TICKS_CEIL(SB_FPGA_SPI_STATS_LOG_MS)) {
+    if (elapsed < SB_MS_TO_TICKS_CEIL(SB_FPGA_SPI_STATS_LOG_MS)) {
         return;
     }
 
-    for (size_t i = 0; i < preview_len; i++) {
-        sample_len += (size_t)snprintf(&sample[sample_len], sizeof(sample) - sample_len,
-                                     "%s%02X", i == 0 ? "" : " ", rx_buf[i]);
-    }
+    // Payload rate over the interval: 16 bits per new sample.
+    const uint32_t ms = (uint32_t)(elapsed * portTICK_PERIOD_MS);
+    const uint32_t kbps = ms ? (uint32_t)(((uint64_t)(ls->samples_new - last_samples) * 16u) / ms) : 0u;
+    last_samples = ls->samples_new;
 
     ESP_LOGI(TAG,
-             "RX reads=%u bytes=%u BLE_frames=%u output_ready=%u spi_err=%u tx_fail=%u skipped=%u sample=%s",
-             (unsigned)s_stats.transactions,
-             (unsigned)s_stats.bytes_clocked,
-             (unsigned)s_stats.frames_sent,
-             sb_frame_output_ready(&s_output) ? 1u : 0u,
-             (unsigned)s_stats.spi_errors,
-             (unsigned)s_stats.tx_failures,
-             (unsigned)s_stats.skipped_reads,
-             sample);
+             "FPGA link: %u kbps, samples=%u dup=%u | frames ok=%u bad sync/len/crc=%u/%u/%u | "
+             "fpga_dropped=%u missing=%u unexplained=%u | ctrl_bad=%u ack_rej=%u resync=%u | "
+             "reads=%u spi_err=%u | BLE frames=%u ready=%u tx_fail=%u skipped=%u",
+             (unsigned)kbps, (unsigned)ls->samples_new, (unsigned)ls->samples_dup,
+             (unsigned)ls->frames_ok, (unsigned)ls->bad_sync, (unsigned)ls->bad_len, (unsigned)ls->bad_crc,
+             (unsigned)ls->fpga_dropped, (unsigned)ls->counter_missing, (unsigned)ls->unexplained,
+             (unsigned)ls->ctrl_bad, (unsigned)ls->ack_rejected, (unsigned)ls->resyncs,
+             (unsigned)s_stats.transactions, (unsigned)s_stats.spi_errors,
+             (unsigned)s_stats.frames_sent, sb_frame_output_ready(&s_output) ? 1u : 0u,
+             (unsigned)s_stats.tx_failures, (unsigned)s_stats.skipped_reads);
     *last_stats_log = now;
 }
 
+// Hand pending payload to the output in even-length chunks. Returns false if
+// the output rejected a chunk; the rest stays pending and is retried with the
+// same sequence number, exactly as the raw reader did.
+static bool send_pending(sb_fpga_spi_pending_t *pending)
+{
+    while (pending->sent < pending->len) {
+        const size_t left = pending->len - pending->sent;
+        const size_t chunk = left > SB_FPGA_SPI_CHUNK_LEN ? SB_FPGA_SPI_CHUNK_LEN : left;
+
+        if (!sb_fpga_spi_send_frame(&pending->data[pending->sent], chunk, &s_frame_sequence,
+                                    &s_output, &s_stats.frames_sent)) {
+            return false;
+        }
+        pending->sent += chunk;
+    }
+    return true;
+}
+
+static bool alloc_dma_buffers(void)
+{
+    if (s_tx_buf == NULL) {
+        s_tx_buf = spi_bus_dma_memory_alloc(SB_FPGA_SPI_HOST, SB_FPGA_SPI_READ_LEN, 0);
+    }
+    if (s_rx_buf == NULL) {
+        s_rx_buf = spi_bus_dma_memory_alloc(SB_FPGA_SPI_HOST, SB_FPGA_SPI_READ_LEN, 0);
+    }
+    return s_tx_buf != NULL && s_rx_buf != NULL;
+}
+
+// One framed read per iteration:
+//   1. Build the control block, acknowledging everything received so far.
+//   2. Clock SB_FPGA_SPI_READ_LEN bytes (DMA).
+//   3. Check the frame; keep only samples not received before.
+//   4. Hand them to the output; while it refuses, retry without reading, so
+//      the FPGA keeps them (nothing is acked until the next read).
+//   5. If the frame filled the read, the FPGA has more: read again at once.
+//      Otherwise wait for the poll period.
 static void fpga_spi_live_task(void *arg)
 {
-    const uint8_t tx_buf[CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES] = {0};
-    uint8_t rx_buf[CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES] = {0};
-    bool pending = false;
+    sb_fpga_spi_pending_t pending = {0};
+    bool read_again = false;
     TickType_t last_wake = xTaskGetTickCount();
-    TickType_t last_stats_log = last_wake - SB_MS_TO_TICKS_CEIL(SB_FPGA_SPI_STATS_LOG_MS);
+    TickType_t last_stats_log = last_wake;
     (void)arg;
 
     while (1) {
@@ -396,8 +478,19 @@ static void fpga_spi_live_task(void *arg)
             continue;
         }
 
-        if (!pending) {
-            const esp_err_t err = fpga_spi_exchange(tx_buf, rx_buf, sizeof(rx_buf));
+        if (s_rx_buf == NULL && (sb_fpga_spi_live_init_bus() != ESP_OK || !alloc_dma_buffers())) {
+            ESP_LOGW(TAG, "FPGA SPI bus or DMA buffers unavailable, retrying");
+            vTaskDelay(SB_MS_TO_TICKS_CEIL(1000));
+            last_wake = xTaskGetTickCount();
+            continue;
+        }
+
+        read_again = false;
+        if (pending.sent >= pending.len) {
+            sb_fpga_link_frame_t frame;
+
+            sb_fpga_link_build_ctrl(&s_link, s_tx_buf, SB_FPGA_SPI_READ_LEN);
+            const esp_err_t err = fpga_spi_exchange(s_tx_buf, s_rx_buf, SB_FPGA_SPI_READ_LEN);
             if (err != ESP_OK) {
                 s_stats.spi_errors++;
                 ESP_LOGW(TAG, "SPI read failed: %s", esp_err_to_name(err));
@@ -406,29 +499,43 @@ static void fpga_spi_live_task(void *arg)
                 continue;
             }
             s_stats.transactions++;
-            s_stats.bytes_clocked += sizeof(rx_buf);
-            pending = true;
-            if (raw_console_dump_enabled()) {
-                dump_rx_raw_console(rx_buf, sizeof(rx_buf));
-                pending = false;
-            } else if (raw_console_mirror_enabled()) {
-                dump_rx_raw_console(rx_buf, sizeof(rx_buf));
+            s_stats.bytes_clocked += SB_FPGA_SPI_READ_LEN;
+
+            if (raw_console_dump_enabled() || raw_console_mirror_enabled()) {
+                dump_rx_raw_console(s_rx_buf, SB_FPGA_SPI_READ_LEN);
+            }
+
+            // Always parse, even in raw-dump mode: the next read's ack is
+            // what lets the FPGA free this data.
+            if (sb_fpga_link_process(&s_link, s_rx_buf, SB_FPGA_SPI_READ_LEN, &frame) == SB_FPGA_LINK_OK) {
+                read_again = frame.full;
+                if (frame.payload_len > 0 && !raw_console_dump_enabled()) {
+                    pending.data = frame.payload;
+                    pending.len = frame.payload_len;
+                    pending.sent = 0;
+                    pending.output_was_ready = sb_frame_output_ready(&s_output);
+                }
             }
         }
 
-        if (pending) {
-            const bool output_ready = sb_frame_output_ready(&s_output);
-            // Keep this read until enqueue succeeds; retries must not clock new data.
-            if (sb_fpga_spi_send_frame(rx_buf, sizeof(rx_buf), &s_frame_sequence,
-                                      &s_output, &s_stats.frames_sent)) {
-                pending = false;
-                if (!output_ready) {
+        if (pending.sent < pending.len) {
+            if (send_pending(&pending)) {
+                if (!pending.output_was_ready) {
                     s_stats.skipped_reads++;
                 }
             } else {
                 s_stats.tx_failures++;
+                read_again = false;
             }
-            log_rx_status_if_due(xTaskGetTickCount(), &last_stats_log, rx_buf, sizeof(rx_buf));
+        }
+
+        log_rx_status_if_due(xTaskGetTickCount(), &last_stats_log);
+
+        if (read_again && pending.sent >= pending.len) {
+            // The FPGA buffer has more than one read's worth; drain it now.
+            taskYIELD();
+            last_wake = xTaskGetTickCount();
+            continue;
         }
 
         const TickType_t period = SB_MS_TO_TICKS_CEIL(CONFIG_SIGNALBENCH_FPGA_SPI_POLL_PERIOD_MS);
@@ -457,6 +564,7 @@ static void live_start(const sb_stream_output_t *output)
     }
 
     memset(&s_stats, 0, sizeof(s_stats));
+    sb_fpga_link_init(&s_link, CONFIG_SIGNALBENCH_FPGA_SPI_CHECK_COUNTER);
     s_frame_sequence = 0;
     s_task_live = true;
 
@@ -479,9 +587,11 @@ static void live_start(const sb_stream_output_t *output)
     }
 
     if (!raw_console_dump_enabled()) {
-        ESP_LOGI(TAG, "FPGA raw SPI/TLV stream started: reading %u bytes every %u ms, no control commands",
+        ESP_LOGI(TAG, "FPGA framed SPI stream started: %u-byte DMA reads at %u Hz, every %u ms or back to back when full%s",
                  (unsigned)CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES,
-                 (unsigned)CONFIG_SIGNALBENCH_FPGA_SPI_POLL_PERIOD_MS);
+                 (unsigned)CONFIG_SIGNALBENCH_FPGA_SPI_CLOCK_HZ,
+                 (unsigned)CONFIG_SIGNALBENCH_FPGA_SPI_POLL_PERIOD_MS,
+                 CONFIG_SIGNALBENCH_FPGA_SPI_CHECK_COUNTER ? ", checking the FPGA test counter" : "");
     }
 }
 

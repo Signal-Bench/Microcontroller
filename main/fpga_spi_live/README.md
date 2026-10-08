@@ -1,8 +1,10 @@
 # SignalBench FPGA SPI Live Bring-up
 
-This folder is the hardware-facing path for the first FPGA-to-MCU SPI wire test.
-It replaces the old generated SPI payload with bytes clocked from the iCE40UP5K
-over the board's real-time SPI link.
+This folder reads the FPGA's sample stream over SPI and forwards it to BLE.
+The FPGA side is `spi_frame_stream/` in the fpga-code repo. Its
+[`README.md`](https://github.com/Signal-Bench/fpga-code/blob/feat/spi-frame-stream/spi_frame_stream/README.md)
+is the protocol spec; `signalbench_fpga_link.c` implements the MCU half of it.
+The goal is **1 Mbps of payload, FPGA to MCU, with nothing lost**.
 
 ## Electrical Contract
 
@@ -18,8 +20,8 @@ The ESP32-H2 is the SPI master and the FPGA is the SPI slave.
 | `RT_CSn` | `GPIO27` | MCU to FPGA | Active low; USB D+ pad; live SPI requires explicit USB pad reclaim |
 
 Mode is `0` (`CPOL=0`, `CPHA=0`), MSB first, with CS framing a complete
-transaction. The default devkit speed is `1 MHz`, with a supported maximum
-of `2 MHz` for the FPGA's 24 MHz fabric transmitter.
+transaction. The default speed is `2 MHz`. The FPGA's fabric SPI slave
+oversamples SCK at 24 MHz and supports up to `3 MHz`.
 
 On ESP32-H2, `GPIO26` and `GPIO27` are the built-in USB Serial/JTAG D-/D+
 pads. The firmware leaves those pads alone by default so the board remains
@@ -41,103 +43,138 @@ It keeps `GPIO26/GPIO27` free for USB Serial/JTAG.
 | `RT_MISO` | `GPIO11` | `J3-5` | FPGA to MCU |
 | `RT_CSn` | `GPIO22` | `J3-9` | MCU to FPGA, active low |
 
-## Raw FPGA SPI Flow
+## Framed FPGA SPI Flow
 
-The ESP32-H2 is the master; both FPGA stream images are slaves. The FPGA
-continuously queues data and sends raw bytes when the MCU asserts CS and
-supplies SCK. The MCU performs one transfer with zero-filled MOSI bytes per
-poll. There are no READ requests, ready handshakes, mode commands, headers,
-valid-byte counts, ACKs, or command-turnaround waits.
+Every SPI transfer is one frame (`CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES`,
+default 2048 bytes). In short:
 
-The counter image sends ascending printable ASCII from space through `~`,
-then LF. The fixed-message image sends repeating `Hello World!`. Both queue
-up to 3 kB/s and pause the synthetic source when the FIFO is full. See
-[`SPI_RAW_STREAM.md`](https://github.com/Signal-Bench/fpga-code/blob/fix/spi-stream-reliability/SPI_RAW_STREAM.md).
+1. The MCU builds a 10-byte control block at the start of MOSI: magic `5C`,
+   **ack** (offset of the next sample it needs), read length, flags, CRC-16.
+   The rest of MOSI is zero.
+2. The FPGA answers on MISO in the same transfer: `A5 5A 01`, start offset,
+   sample count, cumulative drop count, status, the samples, CRC-16, then
+   `FF` padding.
+3. The FPGA frees samples only when an ack covers them. A frame that fails
+   the sync, length or CRC check is ignored: the MCU changes nothing, sends
+   the same ack again, and the FPGA resends. Resent samples the MCU already
+   has are skipped by offset.
+4. If the frame filled the read, the FPGA probably has more buffered, so the
+   reader reads again immediately. Otherwise it waits for the next poll
+   period (`POLL_PERIOD_MS`, default 10 ms).
 
-The default reader uses 1 MHz, 64 bytes every 10 ms (6.4 kB/s of wire clocks).
-It retains the ESP32 default sample point and uses two clocks of CS setup/hold.
-A mutex protects each SPI transfer. Both FPGA images use the shared fabric
-transmitter in `common/spi_raw_tx.v`, which commits FIFO bytes at the eighth
-rising SCK edge and loads the next byte only at a byte boundary.
+The only way to lose data is the FPGA's 128 KB buffer filling up, about one
+second at 1 Mbps. Those drops are counted by the FPGA and reported in every
+frame.
 
-## Byte Preservation
+With the FPGA's fake sensor (an incrementing 16-bit counter) and
+`CONFIG_SIGNALBENCH_FPGA_SPI_CHECK_COUNTER=y`, the reader checks every sample.
+Any gap the FPGA did not report as a drop counts as `unexplained`.
 
-Every received byte is wrapped unchanged, including `00`, `FF`, `2E`
-(a period), CR, LF, and sequences resembling the removed packet header.
-Nothing is parsed, stripped, or rejected based on byte contents.
+Throughput at 2 MHz with 2048-byte reads: 2024 payload bytes per 8.2 ms
+transfer, a **1.98 Mbps** ceiling, about 2x the 1 Mbps the sensor produces.
 
-When the source FIFO is empty at a byte boundary, the FPGA returns `FF`. Without a
-data-ready signal or an agreed frame boundary, idle `FF` cannot be
-distinguished from legitimate binary `FF`. Both are retained. Padding dots
-can therefore remain in an ASCII view; deleting periods or filtering `FF`
-would corrupt general binary data. No new data-ready wiring is added.
+### DMA and cache
 
-If BLE rejects a send, the reader retains that raw read and retries the same
-frame and sequence before clocking new data. Congestion therefore stalls the
-synthetic FPGA source rather than losing already-read bytes. Output readiness
-waits for notifications and a sufficient MTU; disconnected or unready reads
-are still drained and counted as `skipped`. This is enqueue retry, not a
-phone acknowledgement or recovery from physical MISO errors.
+Reads above 64 bytes need DMA, so the bus is initialised with
+`SPI_DMA_CH_AUTO`. Both buffers come from `spi_bus_dma_memory_alloc()`, which
+returns DMA-capable internal RAM with the alignment the driver needs, and
+their lengths are a multiple of 4. Transfers set
+`SPI_TRANS_DMA_BUFFER_ALIGN_MANUAL`, so if a buffer were ever unsuitable the
+driver returns an error instead of silently copying through a bounce buffer.
+The ESP32-H2 has no cache in front of internal RAM and no PSRAM, so there is
+no cache to write back or invalidate. On a chip that does have one, the
+driver handles it for buffers from `spi_bus_dma_memory_alloc()`. The CPU only
+touches a buffer before `spi_device_transmit()` starts or after it returns,
+never while DMA owns it.
 
-## Output Shape
+### Output Shape
 
-Each successful SPI read becomes a complete SignalBench frame:
+New samples are wrapped in SignalBench frames exactly as before (sequence,
+Transport Type = SPI, CS = 0, Mode = 0, SPI Data TLV), in chunks of up to
+224 bytes, so a chunk never splits a 16-bit sample. A frame is
+`19 + chunk` bytes; the phone must still negotiate ATT MTU of at least 246
+for full chunks. Only new samples are forwarded: the header, CRC and padding
+are stripped, and duplicates from resends are dropped.
 
-- Eight-byte frame header with an incrementing sequence.
-- Transport Type = SPI (`01 01 01`).
-- SPI Chip Select = 0 (`20 01 00`).
-- SPI Mode = 0 (`21 01 00`).
-- SPI Data = the entire raw read (`22 <length> <bytes>`).
-
-Frame size is `19 + read length`: the default 64-byte read produces 83 bytes.
-The phone must enable notifications and negotiate ATT MTU at least 86.
-MTU and congestion state reset on every connection so a previous peer's MTU
-cannot make a new connection appear ready prematurely.
-ASCII views should render the SPI Data TLV, not binary frame metadata.
-
-The frame sequence advances after an accepted send or an unready read that
-is deliberately discarded. Rejected sends retain the sequence for retry.
-It wraps at 65535 and resets on stream restart. Reads are not buffered for
-later connections.
+If BLE rejects a chunk, the reader keeps it and retries it with the same
+sequence number before reading new data. The FPGA keeps buffering meanwhile.
 BOOT switching remains removed, and changing the active MCU stream sends no
-FPGA control traffic. The compatibility API `sb_fpga_spi_live_send_mode()`
-returns `ESP_ERR_NOT_SUPPORTED` for valid types without transmitting anything.
+FPGA control traffic. `sb_fpga_spi_live_send_mode()` returns
+`ESP_ERR_NOT_SUPPORTED` for valid types without transmitting anything.
 
 ## Diagnostics
 
-The console prints RX status on the first successful read and every five
-seconds, independently of the phone:
+The console prints a stats line on the first read and every five seconds:
 
 ```text
-RX reads=1 bytes=64 BLE_frames=0 output_ready=0 spi_err=0 tx_fail=0 skipped=1 sample=20 21 22 23 24 25 26 27
+FPGA link: 1000 kbps, samples=312500 dup=0 | frames ok=2480 bad sync/len/crc=0/0/0 | fpga_dropped=0 missing=0 unexplained=0 | ctrl_bad=0 ack_rej=0 resync=0 | reads=2480 spi_err=0 | BLE frames=0 ready=0 tx_fail=0 skipped=1395
 ```
 
-`reads` and `bytes` count completed raw SPI transfers. `sample` shows the
-first eight bytes of the latest read. `BLE_frames` counts accepted output
-frames; `output_ready` indicates a subscriber with sufficient MTU. `tx_fail`
-counts rejected enqueue attempts; `skipped` counts reads discarded while the
-output is unready. Successful transfers
-do not prove that meaningful source data arrived: all-`FF` reads may reflect
-an empty transmit path or a wiring/FPGA problem.
+| Field | Meaning |
+|---|---|
+| `kbps` | new payload over the last interval; ~1000 when keeping up with the fake sensor |
+| `samples`, `dup` | new samples received; resent ones skipped |
+| `bad sync/len/crc` | frames rejected and re-requested. `bad sync` climbing every read: wiring, wrong FPGA image, or FPGA not running. `bad crc`: signal integrity; try a lower clock |
+| `fpga_dropped` | samples the FPGA dropped because its buffer was full: the MCU fell behind |
+| `missing`, `unexplained` | counter check only. `unexplained` must stay 0; anything else is a real bug |
+| `ctrl_bad`, `ack_rej`, `resync` | FPGA saw a corrupt control block / an ack it could not accept / reader resynchronised (e.g. FPGA reflashed) |
+| `BLE frames`, `ready`, `tx_fail`, `skipped` | as before: accepted BLE frames, subscriber ready, rejected sends, chunks discarded with no subscriber |
 
-Select `CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX` or
-`CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_BINARY` to bypass BLE packaging
-and dump each raw read. Raw binary output is not terminal-friendly.
-Enable `CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_MIRROR_RAW_HEX` to retain BLE frames
-and also print raw reads. Verbose outgoing frame dumps require
-`CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS`.
+Select `CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX` or `..._RAW_BINARY`
+to dump each raw transfer. Frames are still processed so acks keep going out.
+`CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_MIRROR_RAW_HEX` keeps BLE and also
+prints raw reads. Hex dumps of 2 KB reads are slow and will cut throughput.
 
-The deprecated ASCII-line, partial-line, ready-handshake, and raw-control
-settings are retained for sdkconfig compatibility only and are ignored.
+## Testing 1 Mbps
+
+1. FPGA: `make build flash` in `spi_frame_stream/`. Green LED steady, blue
+   flickering, red dark once the MCU is reading.
+2. MCU: `idf.py build flash monitor` with the defaults (2 MHz, 2048-byte
+   reads, counter check on).
+3. Leave the phone **unsubscribed**, so BLE does not limit the rate. The
+   stats line should show about 1000 kbps, `fpga_dropped=0` and
+   `unexplained=0`.
+4. Optional stress: raise `CLOCK_HZ` to 3 MHz and watch `bad crc`; lower
+   `READ_BYTES` to 256 and check the rate still holds.
+
+## BLE notes (not changed in this branch)
+
+This branch only makes FPGA -> MCU lossless. Things found on the BLE side,
+left for later:
+
+- **BLE cannot carry 1 Mbps.** With a phone subscribed the reader stalls on
+  BLE, the FPGA buffer fills in about a second, and drops are counted. That
+  is expected until the items below are done; check `fpga_dropped`.
+- **Silent discard.** `sb_frame_send()` discards and returns true when the
+  output is not ready (no subscriber or MTU too small), so those chunks are
+  counted as `skipped` and are gone.
+- **What the ack covers.** The ack rides on the next read, and the next
+  read waits until every chunk was accepted by the output, so BLE congestion
+  already backs up into the FPGA buffer. Two gaps remain: the silent discard
+  above, and "accepted" means queued in the BLE stack, not received by the
+  phone. Closing both means waiting for subscriber-ready instead of
+  discarding, and using indications or an app-level ack if the phone side
+  must be guaranteed.
+- **Connection interval** is min 0x10 / max 0x20 (20–40 ms). Request 7.5 ms,
+  the 2M PHY and data length extension, then measure what the phone actually
+  grants.
+- **Chunk size.** The old 225-byte TLV chunk is odd-sized; this reader uses
+  224 so a chunk never splits a sample. Bigger chunks need a bigger MTU.
+- Reads are paced by the poll timer, not by BLE readiness. Once BLE can keep
+  up, pacing reads by BLE credit would be simpler.
 
 ## Build And Test
 
-Run `idf.py build` in the project root. On a Linux/WSL host with GCC, run
-`make -C main/fpga_spi_live/tests test` for sanitizer-enabled raw SPI TLV tests.
-Tests exercise the production SPI packager with all byte values, all supported
-read sizes, all-zero/all-FF reads, sequence wrap, disconnected output, identical
-retries after callback failure, size limits, and invalid TLV rejection.
+Run `idf.py build` in the project root. On a Linux host with GCC, run
+`make -C main/fpga_spi_live/tests test` for sanitizer-enabled tests:
 
-Run `make sim` and `make build` in each FPGA stream directory. Program both
-the rebuilt FPGA image and ESP32 firmware to replace the counted protocol;
-building alone does not update either device.
+- `test_spi_frame`: the BLE TLV packager (unchanged).
+- `test_fpga_link`: CRC, control block, bad-frame rejection, resend overlap,
+  resync, 32-bit offset wrap, counter accounting, and a replay of
+  `tests/vectors/fpga_frames.txt`. That file holds real transfers from the
+  FPGA testbench (`make vectors` in `spi_frame_stream/`); the replay checks
+  that this parser's control blocks match the testbench's byte for byte.
+  Regenerate it whenever the FPGA protocol changes.
+
+Program both the FPGA image and the ESP32 firmware; building alone does not
+update either device.

@@ -2,6 +2,7 @@ idf_component_register(
     SRCS
         "fpga_spi_live/signalbench_fpga_spi_live.c"
         "fpga_spi_live/signalbench_fpga_spi_frame.c"
+        "fpga_spi_live/signalbench_fpga_link.c"
         "signalbench_stream_frame.c"
         "signalbench_stream_uart.c"
         "signalbench_stream_can.c"

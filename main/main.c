@@ -133,7 +133,7 @@ bool sb_ble_stream_ready(void)
     }
 #if CONFIG_SIGNALBENCH_SPI_LIVE_FPGA
     if (sb_stream_manager_get_active() == SB_BUS_SPI &&
-        gatt_mtu < SB_SPI_FRAME_OVERHEAD + CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES + 3u) {
+        gatt_mtu < SB_SPI_FRAME_OVERHEAD + SB_FPGA_SPI_CHUNK_LEN + 3u) {
         return false;
     }
 #endif
