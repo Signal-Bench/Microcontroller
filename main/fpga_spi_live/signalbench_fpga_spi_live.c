@@ -21,9 +21,10 @@
 
 #include "signalbench_board_pins.h"
 #include "signalbench_stream_frame.h"
+#include "signalbench_fpga_spi_frame.h"
 
 #ifndef CONFIG_SIGNALBENCH_FPGA_SPI_CLOCK_HZ
-#define CONFIG_SIGNALBENCH_FPGA_SPI_CLOCK_HZ 2000000
+#define CONFIG_SIGNALBENCH_FPGA_SPI_CLOCK_HZ 1000000
 #endif
 
 #ifndef CONFIG_SIGNALBENCH_FPGA_SPI_POLL_PERIOD_MS
@@ -60,10 +61,13 @@
 #define SB_FPGA_SPI_TASK_STACK 4096
 #define SB_FPGA_SPI_TASK_PRIO 5
 #define SB_FPGA_SPI_STATS_LOG_MS 5000
-#define SB_FPGA_SPI_MAX_TLV_DATA_LEN (SB_STREAM_MAX_PAYLOAD - SB_STREAM_FRAME_HDR_LEN - 3u - 3u - 3u - 2u)
+
+_Static_assert(CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES <= 64,
+               "Non-DMA SPI reads must fit the hardware buffer");
+_Static_assert(CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES <= SB_SPI_FRAME_MAX_DATA_LEN,
+               "Each SPI read must fit one complete TLV frame");
 
 #define SB_FPGA_SPI_MODE0 0u
-#define SB_FPGA_SPI_CS_INDEX 0u
 
 #define SB_ESP32H2_USB_D_MINUS_GPIO GPIO_NUM_26
 #define SB_ESP32H2_USB_D_PLUS_GPIO GPIO_NUM_27
@@ -76,6 +80,7 @@ typedef struct {
     uint32_t frames_sent;
     uint32_t spi_errors;
     uint32_t tx_failures;
+    uint32_t skipped_reads;
 } sb_fpga_spi_stats_t;
 
 static bool s_enable = true;
@@ -268,8 +273,8 @@ esp_err_t sb_fpga_spi_live_init_bus(void)
         .clock_speed_hz = CONFIG_SIGNALBENCH_FPGA_SPI_CLOCK_HZ,
         .spics_io_num = SB_PIN_FPGA_SPI_CSN,
         .queue_size = 1,
-        .cs_ena_pretrans = 1,
-        .cs_ena_posttrans = 1,
+        .cs_ena_pretrans = 2,
+        .cs_ena_posttrans = 2,
     };
     ESP_RETURN_ON_ERROR(spi_bus_add_device(SB_FPGA_SPI_HOST, &dev_cfg, &s_fpga_dev),
                         TAG, "failed to add FPGA SPI device");
@@ -316,52 +321,6 @@ static esp_err_t fpga_spi_exchange(const uint8_t *tx_buf, uint8_t *rx_buf, size_
     return err;
 }
 
-static bool send_spi_rx_frame(const uint8_t *payload, size_t payload_len)
-{
-    const uint8_t chip_select = SB_FPGA_SPI_CS_INDEX;
-    const uint8_t mode = SB_FPGA_SPI_MODE0;
-    size_t offset = 0;
-
-    if (payload == NULL || payload_len == 0) {
-        return true;
-    }
-
-    while (offset < payload_len) {
-        sb_frame_ctx_t frame;
-        const size_t remaining = payload_len - offset;
-        const uint8_t chunk_len = (uint8_t)(remaining > SB_FPGA_SPI_MAX_TLV_DATA_LEN
-                                      ? SB_FPGA_SPI_MAX_TLV_DATA_LEN
-                                      : remaining);
-
-        sb_frame_init(&frame, SB_BUS_SPI);
-        frame.seq = s_frame_sequence;
-        if (!sb_frame_append_tlv(&frame, SB_TLV_SPI_CHIP_SELECT, &chip_select, sizeof(chip_select),
-                                 &s_output, &s_stats.frames_sent, TAG)) {
-            s_stats.tx_failures++;
-            return false;
-        }
-        if (!sb_frame_append_tlv(&frame, SB_TLV_SPI_MODE, &mode, sizeof(mode),
-                                 &s_output, &s_stats.frames_sent, TAG)) {
-            s_stats.tx_failures++;
-            return false;
-        }
-        if (!sb_frame_append_tlv(&frame, SB_TLV_SPI_DATA, &payload[offset], chunk_len,
-                                 &s_output, &s_stats.frames_sent, TAG)) {
-            s_stats.tx_failures++;
-            return false;
-        }
-        const bool sent_ok = sb_frame_send(&frame, &s_output, &s_stats.frames_sent, TAG);
-        s_frame_sequence = frame.seq;
-        if (!sent_ok) {
-            s_stats.tx_failures++;
-            return false;
-        }
-
-        offset += chunk_len;
-    }
-
-    return true;
-}
 
 static void dump_rx_raw_console(const uint8_t *rx_buf, size_t len)
 {
@@ -393,8 +352,7 @@ static void log_rx_status_if_due(TickType_t now, TickType_t *last_stats_log,
     size_t sample_len = 0;
     const size_t preview_len = rx_len < 8u ? rx_len : 8u;
 
-    if (s_stats.transactions != 1u &&
-        (now - *last_stats_log) < SB_MS_TO_TICKS_CEIL(SB_FPGA_SPI_STATS_LOG_MS)) {
+    if ((now - *last_stats_log) < SB_MS_TO_TICKS_CEIL(SB_FPGA_SPI_STATS_LOG_MS)) {
         return;
     }
 
@@ -404,13 +362,14 @@ static void log_rx_status_if_due(TickType_t now, TickType_t *last_stats_log,
     }
 
     ESP_LOGI(TAG,
-             "RX reads=%u bytes=%u BLE_frames=%u output_ready=%u spi_err=%u tx_fail=%u sample=%s",
+             "RX reads=%u bytes=%u BLE_frames=%u output_ready=%u spi_err=%u tx_fail=%u skipped=%u sample=%s",
              (unsigned)s_stats.transactions,
              (unsigned)s_stats.bytes_clocked,
              (unsigned)s_stats.frames_sent,
              sb_frame_output_ready(&s_output) ? 1u : 0u,
              (unsigned)s_stats.spi_errors,
              (unsigned)s_stats.tx_failures,
+             (unsigned)s_stats.skipped_reads,
              sample);
     *last_stats_log = now;
 }
@@ -419,8 +378,9 @@ static void fpga_spi_live_task(void *arg)
 {
     const uint8_t tx_buf[CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES] = {0};
     uint8_t rx_buf[CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES] = {0};
+    bool pending = false;
     TickType_t last_wake = xTaskGetTickCount();
-    TickType_t last_stats_log = last_wake;
+    TickType_t last_stats_log = last_wake - SB_MS_TO_TICKS_CEIL(SB_FPGA_SPI_STATS_LOG_MS);
     (void)arg;
 
     while (1) {
@@ -432,29 +392,51 @@ static void fpga_spi_live_task(void *arg)
 
         if (!s_enable) {
             vTaskDelay(SB_MS_TO_TICKS_CEIL(20));
+            last_wake = xTaskGetTickCount();
             continue;
         }
 
-        const esp_err_t err = fpga_spi_exchange(tx_buf, rx_buf, sizeof(rx_buf));
-        if (err == ESP_OK) {
+        if (!pending) {
+            const esp_err_t err = fpga_spi_exchange(tx_buf, rx_buf, sizeof(rx_buf));
+            if (err != ESP_OK) {
+                s_stats.spi_errors++;
+                ESP_LOGW(TAG, "SPI read failed: %s", esp_err_to_name(err));
+                vTaskDelay(SB_MS_TO_TICKS_CEIL(100));
+                last_wake = xTaskGetTickCount();
+                continue;
+            }
             s_stats.transactions++;
             s_stats.bytes_clocked += sizeof(rx_buf);
+            pending = true;
             if (raw_console_dump_enabled()) {
                 dump_rx_raw_console(rx_buf, sizeof(rx_buf));
-            } else {
-                if (raw_console_mirror_enabled()) {
-                    dump_rx_raw_console(rx_buf, sizeof(rx_buf));
-                }
-                (void)send_spi_rx_frame(rx_buf, sizeof(rx_buf));
-                log_rx_status_if_due(xTaskGetTickCount(), &last_stats_log, rx_buf, sizeof(rx_buf));
+                pending = false;
+            } else if (raw_console_mirror_enabled()) {
+                dump_rx_raw_console(rx_buf, sizeof(rx_buf));
             }
-        } else {
-            s_stats.spi_errors++;
-            ESP_LOGW(TAG, "SPI read failed: %s", esp_err_to_name(err));
-            vTaskDelay(SB_MS_TO_TICKS_CEIL(100));
         }
 
-        vTaskDelayUntil(&last_wake, SB_MS_TO_TICKS_CEIL(CONFIG_SIGNALBENCH_FPGA_SPI_POLL_PERIOD_MS));
+        if (pending) {
+            const bool output_ready = sb_frame_output_ready(&s_output);
+            // Keep this read until enqueue succeeds; retries must not clock new data.
+            if (sb_fpga_spi_send_frame(rx_buf, sizeof(rx_buf), &s_frame_sequence,
+                                      &s_output, &s_stats.frames_sent)) {
+                pending = false;
+                if (!output_ready) {
+                    s_stats.skipped_reads++;
+                }
+            } else {
+                s_stats.tx_failures++;
+            }
+            log_rx_status_if_due(xTaskGetTickCount(), &last_stats_log, rx_buf, sizeof(rx_buf));
+        }
+
+        const TickType_t period = SB_MS_TO_TICKS_CEIL(CONFIG_SIGNALBENCH_FPGA_SPI_POLL_PERIOD_MS);
+        const TickType_t now = xTaskGetTickCount();
+        if ((now - last_wake) >= period) {
+            last_wake = now;
+        }
+        vTaskDelayUntil(&last_wake, period);
     }
 }
 

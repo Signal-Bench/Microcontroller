@@ -44,12 +44,12 @@ menu "SignalBench FPGA SPI Live Bring-up"
     config SIGNALBENCH_FPGA_SPI_CLOCK_HZ
         int "FPGA SPI clock frequency"
         depends on SIGNALBENCH_SPI_LIVE_FPGA
-        range 100000 10000000
-        default 2000000
+        range 100000 2000000
+        default 1000000
         help
-            Defaults to 2 MHz for margin through the iCE40 hard-SPI block and
-            its general-fabric pin routing. Raise this only after validating
-            the link on the target board.
+            Defaults to 1 MHz for MISO and CS timing margin. The FPGA raw
+            transmitter synchronizes SCK into a 24 MHz core clock and supports
+            up to 2 MHz. Raise this only after validating the target board.
 
     choice SIGNALBENCH_FPGA_SPI_PIN_PROFILE
         prompt "FPGA SPI pin profile"

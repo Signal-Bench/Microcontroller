@@ -19,6 +19,7 @@
 
 #include "signalbench_stream_manager.h"
 #include "sdkconfig.h"
+#include "fpga_spi_live/signalbench_fpga_spi_frame.h"
 
 #ifndef CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX
 #define CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX 0
@@ -88,6 +89,7 @@ static esp_gatt_if_t gatt_if_for_notify = ESP_GATT_IF_NONE;
 static uint16_t conn_id_for_notify = 0;
 static bool is_connected = false;
 static bool notify_enabled = false;
+static bool notify_congested = false;
 static bool adv_data_configured = false;
 static uint8_t adv_config_done = 0;
 static uint16_t gatt_mtu = 23;
@@ -126,7 +128,16 @@ static const esp_gatts_attr_db_t gatt_db[IDX_NB] = {
 
 bool sb_ble_stream_ready(void)
 {
-    return is_connected && notify_enabled && (gatt_if_for_notify != ESP_GATT_IF_NONE);
+    if (!is_connected || !notify_enabled || gatt_if_for_notify == ESP_GATT_IF_NONE) {
+        return false;
+    }
+#if CONFIG_SIGNALBENCH_SPI_LIVE_FPGA
+    if (sb_stream_manager_get_active() == SB_BUS_SPI &&
+        gatt_mtu < SB_SPI_FRAME_OVERHEAD + CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES + 3u) {
+        return false;
+    }
+#endif
+    return true;
 }
 
 bool sb_ble_send_data_stream(const uint8_t *data, size_t len)
@@ -137,7 +148,7 @@ bool sb_ble_send_data_stream(const uint8_t *data, size_t len)
     if (data == NULL || len == 0 || len > DATA_CHUNK_SIZE) {
         return false;
     }
-    if (!sb_ble_stream_ready()) {
+    if (!sb_ble_stream_ready() || notify_congested) {
         return false;
     }
 
@@ -361,6 +372,8 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                 param->connect.conn_id, ESP_BD_ADDR_HEX(param->connect.remote_bda));
         is_connected = true;
         notify_enabled = false;
+        notify_congested = false;
+        gatt_mtu = 23;
         conn_id_for_notify = param->connect.conn_id;
         gatt_if_for_notify = gatts_if;
         esp_ble_gap_update_conn_params(&conn_params);
@@ -368,6 +381,9 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
     case ESP_GATTS_MTU_EVT:
         gatt_mtu = param->mtu.mtu;
         ESP_LOGI(CONN_TAG, "MTU updated: %u", gatt_mtu);
+        break;
+    case ESP_GATTS_CONGEST_EVT:
+        notify_congested = param->congest.congested;
         break;
     case ESP_GATTS_WRITE_EVT:
         if (param->write.handle == gatt_handle_table[IDX_CHAR_CFG] && param->write.len == 2) {
@@ -381,6 +397,9 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                 ESP_BD_ADDR_HEX(param->disconnect.remote_bda), param->disconnect.reason);
         is_connected = false;
         notify_enabled = false;
+        notify_congested = false;
+        gatt_mtu = 23;
+        gatt_if_for_notify = ESP_GATT_IF_NONE;
         start_advertising_if_ready();
         break;
     default:

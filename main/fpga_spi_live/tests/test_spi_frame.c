@@ -1,4 +1,5 @@
 #include "signalbench_stream_frame.h"
+#include "signalbench_fpga_spi_frame.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -41,14 +42,11 @@ static void append_raw_spi(sb_frame_ctx_t *frame, const uint8_t *data, uint8_t l
 static void check_tlv(const uint8_t *data, uint8_t len)
 {
     const uint8_t tlv_prefix[] = {0x01, 0x01, 0x01, 0x20, 0x01, 0x00, 0x21, 0x01, 0x00, 0x22};
-    sb_frame_ctx_t frame;
+    uint16_t sequence = 0x1234;
     uint32_t frames_sent = 0;
 
-    sb_frame_init(&frame, SB_BUS_SPI);
-    frame.seq = 0x1234;
-    append_raw_spi(&frame, data, len, &frames_sent);
-    assert(sb_frame_send(&frame, &output, &frames_sent, "test"));
-    assert(frames_sent == 1 && frame.seq == 0x1235);
+    assert(sb_fpga_spi_send_frame(data, len, &sequence, &output, &frames_sent));
+    assert(frames_sent == 1 && sequence == 0x1235);
     assert(sent_len == 19u + len);
     const uint8_t header[] = {0x53, 0x42, 0x01, 0x00, 0x34, 0x12, (uint8_t)(11u + len), 0x00};
     assert(memcmp(sent_frame, header, sizeof(header)) == 0);
@@ -94,6 +92,41 @@ int main(void)
     append_raw_spi(&frame, binary, sizeof(binary), &frames_sent);
     assert(!sb_frame_send(&frame, &output, &frames_sent, "test"));
     assert(frame.seq == 2 && frames_sent == 1 && tx_calls == calls_before + 1);
-    puts("PASS: full raw SPI TLVs, all byte values, no filtering, sequence wrap/disconnect/failure");
+
+    uint16_t sequence = 0xFFFF;
+    frames_sent = 0;
+    assert(!sb_fpga_spi_send_frame(raw, sizeof(raw), &sequence, &output, &frames_sent));
+    assert(sequence == 0xFFFF && frames_sent == 0);
+    uint8_t rejected_frame[SB_STREAM_MAX_PAYLOAD];
+    memcpy(rejected_frame, sent_frame, sent_len);
+    const size_t rejected_len = sent_len;
+    tx_ok = true;
+    assert(sb_fpga_spi_send_frame(raw, sizeof(raw), &sequence, &output, &frames_sent));
+    assert(sequence == 0 && frames_sent == 1);
+    assert(sent_len == rejected_len && memcmp(rejected_frame, sent_frame, sent_len) == 0);
+
+    const uint32_t retry_calls = tx_calls;
+    ready = false;
+    assert(sb_fpga_spi_send_frame(raw, sizeof(raw), &sequence, &output, &frames_sent));
+    assert(sequence == 1 && frames_sent == 1 && tx_calls == retry_calls);
+    ready = true;
+
+    uint8_t largest[SB_SPI_FRAME_MAX_DATA_LEN + 1u];
+    memset(largest, 0xFF, sizeof(largest));
+    check_tlv(largest, SB_SPI_FRAME_MAX_DATA_LEN);
+    const uint32_t valid_calls = tx_calls;
+    assert(!sb_fpga_spi_send_frame(largest, sizeof(largest), &sequence, &output, &frames_sent));
+    assert(!sb_fpga_spi_send_frame(NULL, 1, &sequence, &output, &frames_sent));
+    assert(!sb_fpga_spi_send_frame(raw, 0, &sequence, &output, &frames_sent));
+    assert(!sb_fpga_spi_send_frame(raw, 1, NULL, &output, &frames_sent));
+    assert(tx_calls == valid_calls && sequence == 1);
+
+    sb_frame_init(&frame, SB_BUS_SPI);
+    assert(!sb_frame_append_tlv(&frame, SB_TLV_SPI_DATA, NULL, 64, &output, &frames_sent, "test"));
+    assert(frame.len == SB_STREAM_FRAME_HDR_LEN && frame.tlv_len == 0);
+    assert(sb_frame_send(&frame, &output, &frames_sent, "test"));
+    assert(tx_calls == valid_calls);
+
+    puts("PASS: production SPI TLVs, binary preservation, bounds, wrap, disconnect, identical retry, invalid TLV rejection");
     return 0;
 }
