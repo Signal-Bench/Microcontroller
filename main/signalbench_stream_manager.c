@@ -71,8 +71,6 @@ void sb_stream_manager_init(const sb_stream_output_t *output)
     if (s_drivers[s_active] != NULL && s_drivers[s_active]->set_enable != NULL) {
         s_drivers[s_active]->set_enable(s_enabled);
     }
-    (void)sb_stream_manager_set_fpga_protocol(s_active);
-
     s_initialized = true;
     ESP_LOGI(TAG, "initialized, active=%s", sb_bus_type_to_str(s_active));
 }
@@ -104,7 +102,6 @@ esp_err_t sb_stream_manager_select(sb_bus_type_t type)
         s_drivers[s_active]->set_enable(s_enabled);
     }
 
-    (void)sb_stream_manager_set_fpga_protocol(type);
     ESP_LOGI(TAG, "active stream selected: %s", sb_bus_type_to_str(type));
     return ESP_OK;
 }

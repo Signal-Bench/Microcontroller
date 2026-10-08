@@ -5,9 +5,6 @@
  */
 #include <stdio.h>
 #include <string.h>
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
-#include "driver/gpio.h"
 #include "esp_system.h"
 #include "esp_log.h"
 #include "nvs_flash.h"
@@ -37,18 +34,11 @@
 
 #define APP_ID_PLACEHOLDER 0
 #define DATA_CHUNK_SIZE 244
-#define BUTTON_TASK_STACK 3072
-#define BUTTON_TASK_PRIO 3
-#define BUTTON_POLL_MS 20
-#define BUTTON_DEBOUNCE_MS 40
-#define BOOT_BUTTON_GPIO GPIO_NUM_9
-#define BOOT_BUTTON_ACTIVE_LEVEL 0
 #define ADV_CONFIG_FLAG (1u << 0)
 #define SCAN_RSP_CONFIG_FLAG (1u << 1)
 
 static void esp_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param);
 static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if, esp_ble_gatts_cb_param_t *param);
-static void boot_button_task(void *arg);
 static void start_advertising_if_ready(void);
 
 static const char *CONN_TAG = "CONN_DEMO";
@@ -185,65 +175,6 @@ static void start_advertising_if_ready(void)
     }
 }
 
-static void toggle_fpga_test_pattern(void)
-{
-    sb_bus_type_t current = sb_stream_manager_get_fpga_protocol();
-    sb_bus_type_t next = (current == SB_BUS_SPI) ? SB_BUS_DIO : SB_BUS_SPI;
-    const char *pattern = (next == SB_BUS_DIO) ? "Hello World" : "ascending ASCII";
-    esp_err_t err = sb_stream_manager_set_fpga_protocol(next);
-
-    if (err == ESP_OK) {
-        ESP_LOGI(CONN_TAG, "BOOT button pressed, FPGA test pattern -> %s", pattern);
-    } else {
-        ESP_LOGW(CONN_TAG, "BOOT button test-pattern command failed: %s", esp_err_to_name(err));
-    }
-}
-
-static void boot_button_task(void *arg)
-{
-    const TickType_t poll_ticks = pdMS_TO_TICKS(BUTTON_POLL_MS);
-    const TickType_t debounce_ticks = pdMS_TO_TICKS(BUTTON_DEBOUNCE_MS);
-    bool stable_pressed;
-    TickType_t state_changed_at;
-    (void)arg;
-
-    stable_pressed = (gpio_get_level(BOOT_BUTTON_GPIO) == BOOT_BUTTON_ACTIVE_LEVEL);
-    state_changed_at = xTaskGetTickCount();
-
-    while (1) {
-        bool raw_pressed = (gpio_get_level(BOOT_BUTTON_GPIO) == BOOT_BUTTON_ACTIVE_LEVEL);
-        TickType_t now = xTaskGetTickCount();
-
-        if (raw_pressed != stable_pressed) {
-            if ((now - state_changed_at) >= debounce_ticks) {
-                stable_pressed = raw_pressed;
-                state_changed_at = now;
-                if (stable_pressed) {
-                    toggle_fpga_test_pattern();
-                }
-            }
-        } else {
-            state_changed_at = now;
-        }
-
-        vTaskDelay(poll_ticks > 0 ? poll_ticks : 1);
-    }
-}
-
-static void init_boot_button_input(void)
-{
-    const gpio_config_t io_conf = {
-        .pin_bit_mask = (1ULL << BOOT_BUTTON_GPIO),
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_ENABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-
-    ESP_ERROR_CHECK(gpio_config(&io_conf));
-    ESP_LOGI(CONN_TAG, "BOOT button FPGA test-pattern toggle enabled on GPIO %d", (int)BOOT_BUTTON_GPIO);
-}
-
 static void configure_console_for_raw_dump(void)
 {
 #if CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX || CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_BINARY || CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_MIRROR_RAW_HEX
@@ -344,11 +275,6 @@ static void app_main_original_backup(void)
     };
     sb_stream_manager_init(&output);
     (void)sb_stream_manager_select(SB_BUS_SPI);
-    init_boot_button_input();
-
-    if (xTaskCreate(boot_button_task, "boot_button_task", BUTTON_TASK_STACK, NULL, BUTTON_TASK_PRIO, NULL) != pdPASS) {
-        ESP_LOGE(CONN_TAG, "failed to create boot_button_task");
-    }
 }
 
 void app_main(void)

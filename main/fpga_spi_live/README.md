@@ -18,7 +18,7 @@ The ESP32-H2 is the SPI master and the FPGA is the SPI slave.
 | `RT_CSn` | `GPIO27` | MCU to FPGA | Active low; USB D+ pad; live SPI requires explicit USB pad reclaim |
 
 Mode is `0` (`CPOL=0`, `CPHA=0`), MSB first, with CS framing a complete
-transaction. The current devkit bring-up speed is `4 MHz`.
+transaction. The current devkit bring-up speed is `2 MHz`.
 
 On ESP32-H2, `GPIO26` and `GPIO27` are the built-in USB Serial/JTAG D-/D+
 pads. The firmware leaves those pads alone by default so the board remains
@@ -40,96 +40,93 @@ It keeps `GPIO26/GPIO27` free for USB Serial/JTAG.
 | `RT_MISO` | `GPIO11` | `J3-5` | FPGA to MCU |
 | `RT_CSn` | `GPIO22` | `J3-9` | MCU to FPGA, active low |
 
-## Tomorrow's Line Protocol
+## Raw FPGA SPI Flow
 
-The bring-up reader assumes the FPGA returns an ASCII byte stream while the MCU
-clocks reads. A line is emitted when the MCU sees `LF` or `CR`; if no newline
-arrives, a partial line is emitted after the idle flush timeout.
+The ESP32-H2 is the master; both FPGA stream images are slaves. The FPGA
+continuously queues data and sends raw bytes when the MCU asserts CS and
+supplies SCK. The MCU performs one transfer with zero-filled MOSI bytes per
+poll. There are no READ requests, ready handshakes, mode commands, headers,
+valid-byte counts, ACKs, or command-turnaround waits.
 
-Idle fill bytes are ignored:
+The counter image sends ascending printable ASCII from space through `~`,
+then LF. The fixed-message image sends repeating `Hello World!`. Both queue
+up to 3 kB/s and pause the synthetic source when the FIFO is full. See
+[`SPI_RAW_STREAM.md`](https://github.com/Signal-Bench/fpga-code/blob/fix/spi-stream-reliability/SPI_RAW_STREAM.md).
 
-- `0x00`
-- `0xFF`
+The default reader uses 2 MHz, 64 bytes every 10 ms (6.4 kB/s of wire clocks).
+It retains the ESP32 default sample point and one clock of CS setup/hold;
+the framing restoration does not change electrical timing or pin assignments.
+A mutex protects each SPI transfer.
 
-The MCU performs an explicit ready handshake before reading. Commands and
-responses use separate SPI transactions because the slave cannot answer a byte
-before it has received it:
+## Byte Preservation
 
-```text
-MCU -> FPGA: 53 42 A5 5A
-FPGA -> MCU: 53 42 4F 4B
-```
+Every received byte is wrapped unchanged, including `00`, `FF`, `2E`
+(a period), CR, LF, and sequences resembling the removed packet header.
+Nothing is parsed, stripped, or rejected based on byte contents.
 
-That response decodes as `SBOK`. For bring-up, the handshake is tolerant by
-default: if the response is absent or different, firmware logs it and continues
-reading raw line bytes. Set `CONFIG_SIGNALBENCH_FPGA_SPI_REQUIRE_HANDSHAKE=y` to
-make the reader wait until the FPGA acknowledges readiness.
+When the source FIFO is empty, the hard IP may return `FF`. Without a
+data-ready signal or an agreed frame boundary, idle `FF` cannot be
+distinguished from legitimate binary `FF`. Both are retained. Padding dots
+can therefore remain in an ASCII view; deleting periods or filtering `FF`
+would corrupt general binary data. No new data-ready wiring is added.
 
-The default SPI clock is 2 MHz. The iCE40 hard-SPI bring-up designs route the
-hard block through general-fabric pins and recommend validating at 1-2 MHz
-before increasing the clock toward the 10 MHz integration limit.
-
-On ESP32-H2, the SPI device uses the driver's default receive sample point and
-one clock of CS setup/hold time. An explicit phase-1 override was tested and
-removed after hardware captures showed substantially more one-to-zero MISO
-errors. Reads run every 10 ms, giving the 64-byte reader 6.4 kB/s of nominal
-capacity and comfortable headroom over the 3 kB/s FPGA test source.
-
-Optional capture mode command:
-
-```text
-MCU -> FPGA: 53 42 4D <transport>
-FPGA -> MCU: 53 42 41 <transport>
-```
-
-The current `spi_counter_stream` bring-up image temporarily maps `SPI` (`01`)
-to ascending printable ASCII and `DIO` (`02`) to `Hello World!`. Mode selection
-succeeds only when the matching ACK is found in the follow-up response read.
-The MCU leaves a short turnaround interval between the command and response
-transactions and retries a mode command up to three times.
-
-For temporary bring-up, each debounced BOOT-button press toggles between those
-two test patterns without changing the active ESP-side SPI stream. Replace this
-hook with the production five-protocol selector when those capture engines are
-implemented in the FPGA.
-
-## Raw Console Dump
-
-Set `CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX=y` to print each SPI
-read directly to the console as hexadecimal bytes. This is a diagnostic
-bring-up setting; it emits all MISO bytes from each 64-byte read every `10 ms`,
-including idle values like `00` and `FF`, and skips the optional ready/mode
-control transfers.
-
-For capture tooling, `CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_BINARY=y`
-writes the SPI RX bytes directly to stdout. Binary mode is intentionally not
-terminal-friendly.
+There is no error correction or resend. MISO sampling errors still need
+hardware diagnosis. Disconnects, failed BLE sends, and interrupted SPI reads
+are not recovered by this path.
 
 ## Output Shape
 
-Each completed line becomes the existing SignalBench BLE frame:
+Each successful SPI read becomes a complete SignalBench frame:
 
-- `Transport Type` = `SPI`
-- `SPI Chip Select` = `0`
-- `SPI Mode` = `0`
-- `SPI Data` = the ASCII line bytes, without the newline
+- Eight-byte frame header with an incrementing sequence.
+- Transport Type = SPI (`01 01 01`).
+- SPI Chip Select = 0 (`20 01 00`).
+- SPI Mode = 0 (`21 01 00`).
+- SPI Data = the entire raw read (`22 <length> <bytes>`).
 
-The app-side decoder can continue using `TRANSPORT_DECODING_REFERENCE.md`; the
-only practical change is that `SPI Data` is now live line data instead of the old
-synthetic pattern.
+Frame size is `19 + read length`: the default 64-byte read produces 83 bytes.
+The phone must enable notifications and negotiate ATT MTU at least 86.
+ASCII views should render the SPI Data TLV, not binary frame metadata.
 
-The production configuration uses decoded output without raw console mirroring.
-The line decoder packages SPI data into BLE notification frames without
-converting every SPI read or outgoing frame to hex. Enable
-`CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS` only when periodic statistics and
-outgoing frame hex dumps are needed during development.
+The frame sequence advances for every packaged read, including reads while
+the phone is disconnected or an output callback fails. It wraps at 65535
+and resets on stream restart. Reads are not buffered for later connections.
+BOOT switching remains removed, and changing the active MCU stream sends no
+FPGA control traffic. The compatibility API `sb_fpga_spi_live_send_mode()`
+returns `ESP_ERR_NOT_SUPPORTED` for valid types without transmitting anything.
 
-`CONFIG_SIGNALBENCH_FPGA_SPI_PRINT_ASCII` prints completed FPGA ASCII lines in
-decoded mode without enabling raw hex conversion, frame dumps, or statistics.
+## Diagnostics
 
-When raw console dump mode is selected, the line decoder and BLE SPI frames are
-bypassed so the terminal output is just the SPI read data after app startup.
+The console prints RX status on the first successful read and every five
+seconds, independently of the phone:
 
-Set `CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_MIRROR_RAW_HEX=y` with decoded output
-to keep BLE notification frames enabled while also printing every raw SPI RX
-read to the terminal as hexadecimal bytes.
+```text
+RX reads=1 bytes=64 BLE_frames=0 output_ready=0 spi_err=0 tx_fail=0 sample=20 21 22 23 24 25 26 27
+```
+
+`reads` and `bytes` count completed raw SPI transfers. `sample` shows the
+first eight bytes of the latest read. `BLE_frames` counts accepted output
+frames; `output_ready` indicates an output subscriber. Successful transfers
+do not prove that meaningful source data arrived: all-`FF` reads may reflect
+an empty transmit path or a wiring/FPGA problem.
+
+Select `CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX` or
+`CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_BINARY` to bypass BLE packaging
+and dump each raw read. Raw binary output is not terminal-friendly.
+Enable `CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_MIRROR_RAW_HEX` to retain BLE frames
+and also print raw reads. Verbose outgoing frame dumps require
+`CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS`.
+
+The deprecated ASCII-line, partial-line, ready-handshake, and raw-control
+settings are retained for sdkconfig compatibility only and are ignored.
+
+## Build And Test
+
+Run `idf.py build` in the project root. On a Linux/WSL host with GCC, run
+`make -C main/fpga_spi_live/tests test` for sanitizer-enabled raw SPI TLV tests.
+Tests cover all byte values, all supported read sizes, all-zero/all-FF reads,
+sequence wrap, disconnected output, and callback failure.
+
+Run `make sim` and `make build` in each FPGA stream directory. Program both
+the rebuilt FPGA image and ESP32 firmware to replace the counted protocol;
+building alone does not update either device.

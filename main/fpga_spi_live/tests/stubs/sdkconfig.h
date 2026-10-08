@@ -1,0 +1,3 @@
+#pragma once
+
+#define CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS 0

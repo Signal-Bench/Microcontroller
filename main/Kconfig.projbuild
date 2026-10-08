@@ -26,17 +26,20 @@ menu "SignalBench FPGA SPI Live Bring-up"
         bool "Enable verbose stream diagnostics"
         default n
         help
-            Print periodic stream statistics and outgoing frame hex dumps.
+            Print verbose stream statistics and outgoing frame hex dumps.
             Leave this disabled in production to avoid the formatting and
-            console I/O cost on the transfer path.
+            console I/O cost on the transfer path. The live SPI reader always
+            prints a brief RX status on its first read and every five seconds.
 
     config SIGNALBENCH_FPGA_SPI_PRINT_ASCII
-        bool "Print decoded FPGA ASCII lines"
+        bool "Deprecated: print decoded FPGA ASCII lines"
         depends on SIGNALBENCH_SPI_LIVE_FPGA
-        default y
+        default n
         help
-            Print each completed or idle-flushed FPGA ASCII line to the
-            terminal without enabling frame hex dumps or periodic statistics.
+            Compatibility option for older line-decoder bring-up builds.
+            The live BLE path now preserves binary FPGA SPI packets and wraps
+            them in SignalBench TLV frames for the mobile app. Use raw hex
+            console output or raw hex mirroring to inspect received SPI bytes.
 
     config SIGNALBENCH_FPGA_SPI_CLOCK_HZ
         int "FPGA SPI clock frequency"
@@ -109,8 +112,9 @@ menu "SignalBench FPGA SPI Live Bring-up"
         range 1 1000
         default 10
         help
-            A 10 ms period gives a 64-byte reader 6.4 kB/s of nominal
-            capacity, leaving headroom above the 3 kB/s FPGA test source.
+            A 10 ms period clocks 6.4 kB/s with 64-byte reads, leaving
+            headroom above the 3 kB/s FPGA test source. Empty FIFO clocks may
+            return FF; raw streaming provides no valid-byte count.
 
     config SIGNALBENCH_FPGA_SPI_READ_BYTES
         int "Bytes clocked per FPGA SPI read"
@@ -119,7 +123,8 @@ menu "SignalBench FPGA SPI Live Bring-up"
         default 64
         help
             The live reader uses SPI_DMA_DISABLED, which limits ESP32-H2 SPI
-            master transactions to 64 bytes.
+            master transactions to 64 bytes. Every received byte is preserved
+            in the SPI Data TLV; there is no FPGA packet header to remove.
 
     choice SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT
         prompt "FPGA SPI console output"
@@ -130,16 +135,17 @@ menu "SignalBench FPGA SPI Live Bring-up"
             is running.
 
         config SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_DECODED
-            bool "Decoded BLE stream"
+            bool "TLV BLE stream"
             help
-                Parse printable line data and emit BLE stream frames. Terminal
-                line logs are controlled by the decoded ASCII print option.
+                Clock raw data from the FPGA and wrap each read in a complete
+                SignalBench frame. Preserve all bytes, including 00, FF, CR,
+                LF, and periods. No READ, ready, or mode commands are sent.
 
         config SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX
             bool "Raw SPI RX bytes as hex"
             help
-                Print each SPI read as hexadecimal bytes. This includes idle
-                bytes such as 00 and FF.
+                Print each raw SPI read as hexadecimal bytes, including any
+                FF bytes returned while the FPGA transmit path is empty.
 
         config SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_BINARY
             bool "Raw SPI RX bytes as binary"
@@ -153,37 +159,43 @@ menu "SignalBench FPGA SPI Live Bring-up"
         depends on SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_DECODED
         default n
         help
-            When enabled, decoded mode still packages line data into BLE stream
-            frames, and each SPI read is also printed to the console as raw
-            hexadecimal RX bytes for bring-up/debugging.
+            When enabled, TLV BLE stream mode still sends full SignalBench
+            frames to the mobile app, and each SPI read is also printed to the
+            console as raw hexadecimal RX bytes for bring-up/debugging.
 
     config SIGNALBENCH_FPGA_SPI_RAW_DUMP_SKIP_CONTROL
-        bool "Skip ready/mode control SPI traffic in raw console dump mode"
+        bool "Deprecated: skip control traffic in raw console dump mode"
         depends on SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX || SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_BINARY
         default y
         help
-            When enabled, raw console dump mode does not send the optional
-            ready handshake or mode-select command before clocking SPI reads.
+            Compatibility setting only. Raw streaming never sends control
+            commands, regardless of console output mode or this setting.
 
     config SIGNALBENCH_FPGA_SPI_PARTIAL_LINE_FLUSH_MS
-        int "Partial line idle flush in milliseconds"
+        int "Deprecated: partial line idle flush in milliseconds"
         depends on SIGNALBENCH_SPI_LIVE_FPGA
         range 1 5000
         default 100
+        help
+            Compatibility setting for older ASCII line-decoder builds. The
+            live BLE path now emits one TLV-packaged raw payload per SPI read.
 
     config SIGNALBENCH_FPGA_SPI_MAX_LINE_LEN
-        int "Maximum decoded FPGA SPI line length"
+        int "Deprecated: maximum decoded FPGA SPI line length"
         depends on SIGNALBENCH_SPI_LIVE_FPGA
         range 16 220
         default 192
+        help
+            Compatibility setting for older ASCII line-decoder builds. Binary
+            SPI payload sizing is now controlled by the SPI read size and the
+            shared SignalBench frame size.
 
     config SIGNALBENCH_FPGA_SPI_REQUIRE_HANDSHAKE
-        bool "Require FPGA ready handshake before reading"
+        bool "Deprecated: require FPGA ready handshake before reading"
         depends on SIGNALBENCH_SPI_LIVE_FPGA
         default n
         help
-            Leave this off for first wire bring-up. When off, firmware still
-            sends the ready handshake but continues reading line bytes if the
-            FPGA response is not the expected SBOK acknowledgement.
+            Compatibility setting only. The raw FPGA images have no command
+            parser; the reader starts immediately and ignores this setting.
 
 endmenu

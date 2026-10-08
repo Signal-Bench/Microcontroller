@@ -229,14 +229,16 @@ Length is variable.
 | --- | --- |
 | `0..N-1` | Raw SPI payload bytes |
 
-In live FPGA bring-up mode this is one decoded ASCII line from the FPGA. The
-line terminator is not included. Firmware ignores idle fill bytes `0x00` and
-`0xFF`.
+In live FPGA mode this is the entire raw SPI read from the FPGA. The FPGA
+sends no packet header, count, or ACK and requires no READ/ready/mode command.
+The MCU preserves all received bytes, including `0x00`, `0xFF`, `0x2E`, `CR`,
+`LF`, and header-like sequences. Idle `FF` is indistinguishable from binary
+data without a data-ready signal and is not filtered out.
 
 ### Full SPI Example
 
 ```text
-53 42 01 00 01 00 17 00  01 01 01  20 01 01  21 01 02  22 10 A5 A8 AB AE B1 B4 B7 BA BD C0 C3 C6 C9 CC CF D2
+53 42 01 00 01 00 1B 00  01 01 01  20 01 01  21 01 02  22 10 A5 A8 AB AE B1 B4 B7 BA BD C0 C3 C6 C9 CC CF D2
 ```
 
 Breakdown:
@@ -246,6 +248,19 @@ Breakdown:
 - Mode = `2`
 - Data length = `16`
 - Data bytes = `A5 A8 AB AE B1 B4 B7 BA BD C0 C3 C6 C9 CC CF D2`
+
+For a live FPGA SPI read containing `00 FF 0D 0A`, the complete frame is:
+
+```text
+53 42 01 00 00 00 0F 00  01 01 01  20 01 00  21 01 00  22 04 00 FF 0D 0A
+```
+
+This frame contains 15 TLV bytes, with chip select and mode both set to `0`.
+The four received data bytes are preserved unchanged. Frame size is
+`19 + read length`. A default 64-byte raw read produces an 83-byte frame
+with the same TLV layout (ATT MTU at least 86).
+ASCII views should render the SPI Data TLV value, not binary frame metadata;
+never remove literal periods or nonprintable bytes from the protocol itself.
 
 ## 6. DIO TLVs
 
