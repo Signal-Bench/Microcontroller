@@ -10,5 +10,5 @@ idf_component_register(
         "signalbench_stream_manager.c"
         "main.c"
     INCLUDE_DIRS "." "fpga_spi_live"
-    PRIV_REQUIRES bt nvs_flash esp_driver_gpio esp_driver_spi hal
+    PRIV_REQUIRES bt nvs_flash esp_driver_gpio esp_driver_spi hal signalbench_board
 )

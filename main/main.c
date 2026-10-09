@@ -21,6 +21,7 @@
 #include "esp_gatt_common_api.h"
 
 #include "signalbench_stream_manager.h"
+#include "sbb.h"
 #include "sdkconfig.h"
 
 #ifndef CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX
@@ -352,6 +353,7 @@ static void app_main_original_backup(void)
 
 void app_main(void)
 {
+    (void)sbb_init();
     configure_console_for_raw_dump();
     app_main_original_backup();
 }

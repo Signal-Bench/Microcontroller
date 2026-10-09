@@ -1,0 +1,105 @@
+menu "SignalBench board (Charles)"
+
+    config SBB_STATUS_PERIOD_MS
+        int "Console status line period (ms)"
+        range 500 60000
+        default 2000
+        help
+            Period of the "SBB t=... VBAT=..." status line.
+
+    config SBB_GAUGE_POLL_MS
+        int "Fuel gauge poll period (ms)"
+        range 1000 10000
+        default 2000
+        help
+            One 32-byte incremental read per period. The BQ27411 must not see more
+            than two standard commands per second (SLUSBN7D 8.5.4.3).
+
+    config SBB_GAUGE_RETRY_MS
+        int "Fuel gauge re-detect period while absent (ms)"
+        range 2000 60000
+        default 5000
+        help
+            The gauge is powered from the cell (J2): with no cell fitted it NACKs.
+            While absent, detection (and the ITPOR config download) is retried at
+            this period.
+
+    config SBB_LED_SWAP
+        bool "Swap LED expander bits (LED_G on P1, LED_A on P0)"
+        default n
+        help
+            Default: P0 = LED_G (power/run), P1 = LED_A (charging). Enable if the
+            physical LEDs on J6 turn out to be the other way round.
+
+    config SBB_POWEROFF_ON_SHORT_PRESS
+        bool "Short power-button press powers the board off (when USB absent)"
+        default y
+        help
+            Short press with USB absent: blink LED_G 3x, then drive LTC2954 KILL
+            (GPIO14) low. With USB present the board enters charge-display mode
+            instead. A ~3 s hold always forces power off in hardware.
+
+    config SBB_CHGDISP_POWEROFF_ON_USB_OUT
+        bool "Power off when USB is removed while in charge-display mode"
+        depends on SBB_POWEROFF_ON_SHORT_PRESS
+        default y
+        help
+            Charge-display mode is entered because the user asked for power-off
+            while charging; removing USB then completes that request.
+
+    config SBB_GAUGE_FORCE_RECONFIG
+        bool "Force BQ27411 data-memory reconfiguration on every boot"
+        default n
+        help
+            Normally the gauge is configured only after a gauge POR (Flags ITPOR=1)
+            or when DesignCapacity() does not match. Learned values (Qmax, Avg I/P
+            Last Run, Delta Voltage) are never overwritten unless still zero.
+
+    config SBB_GAUGE_DESIGN_CAPACITY_MAH
+        int "Cell design capacity (mAh)"
+        range 100 8000
+        default 1200
+        help
+            PKCELL LP503562 1200 mAh (Charles).
+
+    config SBB_GAUGE_DESIGN_ENERGY_MWH
+        int "Cell design energy (mWh)"
+        range 370 32767
+        default 4440
+        help
+            1200 mAh x 3.7 V nominal (Charles).
+
+    config SBB_GAUGE_TERMINATE_VOLTAGE_MV
+        int "Gauge terminate voltage (mV)"
+        range 2800 3700
+        default 3000
+        help
+            Range limits per SLUUAS7B Table 6-3 p.33.
+
+    config SBB_GAUGE_TAPER_RATE
+        int "Gauge Taper Rate (0.1 h rate units)"
+        range 1 2000
+        default 260
+        help
+            Taper current = DesignCapacity / (0.1 h x TaperRate). 260 -> 46 mA for
+            1200 mAh, above the BQ24232 worst-case termination current (41.5 mA)
+            so Flags[FC] sets at charge termination. A build-time check enforces
+            > 41.5 mA.
+
+    config SBB_GAUGE_WRITE_DEADBAND
+        bool "Write TI Typical current Deadband (5 mA, subclass 107)"
+        default y
+        help
+            OTP default is 0 mA; TI Typical is 5 mA (SLUUAS7B Table 6-5 p.34).
+            Not in the original subclass list - disable to leave it at 0.
+
+    config SBB_TASK_STACK_SIZE
+        int "sbb_task stack size (bytes)"
+        range 3072 16384
+        default 4096
+
+    config SBB_STACK_DEBUG
+        bool "Log sbb_task stack high-water mark every 60 s"
+        default n
+
+endmenu
