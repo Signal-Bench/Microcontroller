@@ -510,7 +510,20 @@ static void sbb_task(void *arg)
             sbb_gauge_data_t d;
             t_poll = sbb_now_ms();
             esp_err_t err = sbb_gauge_poll(&d);
-            if (err == ESP_OK) {
+            /* Only when the last config succeeded: SOFT_RESET clears ITPOR [TRM §2.4.3 p.10, Table 4-2
+             * SOFT_RESET], so ITPOR=1 here means a NEW gauge reset. After a FAILED config ITPOR stays 1
+             * and the 60 s cfg_retry path owns retries - don't re-trigger on every poll. */
+            if ((err == ESP_OK) && (s_work.gauge_cfg != SBB_GAUGE_CFG_FAILED) &&
+                ((d.flags & SBB_GAUGE_FLAG_ITPOR) != 0U) && ((d.flags & SBB_GAUGE_FLAG_CFGUPMODE) == 0U)) {
+                /* Gauge reset itself between polls (cell blip, gauge watchdog, charger-fed brown-out
+                 * with no cell): its RAM config is back to OTP defaults. Don't print numbers from an
+                 * unconfigured gauge - re-identify and reconfigure now (re-emits BOOT). (review F1) */
+                report_i2c_ok(SBB_DEV_GAUGE);
+                sbb_evt("GAUGE_RESET flags=0x%04X - reconfiguring", (unsigned)d.flags);
+                s_work.gauge_valid = false;
+                gstate = G_DETECT;
+                first_boot = true;
+            } else if (err == ESP_OK) {
                 report_i2c_ok(SBB_DEV_GAUGE);
                 gauge_store(&d);
             } else {

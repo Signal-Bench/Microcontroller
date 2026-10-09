@@ -10,6 +10,7 @@ fuel gauge. It does not touch BLE, the FPGA link, the LCD or GPIO9 (BOOT).
 * `main/main.c`: adds `#include "sbb.h"` and calls `(void)sbb_init();` as the first line of
   `app_main()`, before the console setup and BLE init. Board power and LED safety then
   work even if BLE init fails and returns early.
+* **Existing build dirs:** `sdkconfig` is gitignored and the defaults file below is only applied when `sdkconfig` is generated fresh. Anyone with an existing local `sdkconfig` must delete it once (or run `idf.py fullclean`) so the 4 MB flash / large-app partition / console settings take effect.
 * `sdkconfig.defaults.esp32h2` (new) sets:
   * 4 MB flash and the 1.5 MB single-app partition table.
   * UART0 as the console, with no secondary USB-Serial-JTAG console.
@@ -56,12 +57,23 @@ this component leaves it unchanged.
   also ignored, which covers the LTC2954 turn-on blanking window.
 * **No cell temperature sensor.** The OT/UT flags and TDIE come from the gauge **die**
   sensor.
-* **Gauge absent.** U3 is powered from the cell (J2). With no cell, the gauge NACKs; this is
-  a normal state.
-  * The status line prints `NA` for all gauge fields.
+* **Gauge absent / phantom cell.** U3's BAT pin is on the cell node (J2.2), which R13 joins to the
+  BQ24232 BAT output. So:
+  * **No cell, no USB:** the gauge is unpowered and NACKs; this is a normal state. The status line
+    prints `NA` for all gauge fields.
+  * **No cell, USB present:** the charger's no-battery detection loop (BQ24232 §8.4.1.2) sawtooths
+    the cell node between about VLOWV and VRCH, so the gauge **powers up and reports a phantom cell**:
+    `BOOT gauge_cfg=WRITTEN`, a wandering VBAT of ~3.0–4.1 V and a meaningless SOC. If the sawtooth
+    browns the gauge out, expect `EVT GAUGE_RESET` and reconfiguration, and /CHG edges may trip
+    `CHG_FAULT`. None of these readings mean anything without a cell.
   * `I2C_ERR dev=GAUGE` is printed once per state change.
   * Detection is retried every `CONFIG_SBB_GAUGE_RETRY_MS` (5 s). A gauge that appears gets
     its full configuration download.
+
+* **Gauge self-reset while running.** If a poll sees Flags[ITPOR]=1 (and the last configuration
+  succeeded), the gauge has reset itself and lost its RAM configuration. The firmware prints
+  `SBB EVT GAUGE_RESET flags=0x....`, then re-identifies and reconfigures (a new `BOOT` line).
+  A gauge found in CONFIG UPDATE at boot gets a SOFT_RESET first.
 
 ## Gauge configuration
 

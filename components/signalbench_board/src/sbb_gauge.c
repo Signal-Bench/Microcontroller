@@ -77,7 +77,8 @@ static const char *TAG = "SBB";
 
 /* ---- Timing ---- */
 #define G_TBUF_US              100      /* >= 66 us [DS 8.5.4.3 p.11] + margin */
-#define G_STD_MIN_GAP_MS       500U     /* <= 2 standard commands / s [DS 8.5.4.3 p.11] */
+#define G_STD_MIN_GAP_MS       600U     /* <= 2 standard commands / s [DS 8.5.4.3 p.11]; 600 not 500 because
+                                          * sbb_now_ms() truncates (a "500 ms" gap can be 499.x ms) - review F3 */
 /* CFGUPMODE set/clear "may take up to 1 second" [TRM §3.1 steps 3/13 p.15]; 3x margin */
 #define G_CFGMODE_TIMEOUT_MS   3000U
 /* Settle after DataClass/DataBlock select and after checksum commit. Not specified by TI;
@@ -542,6 +543,23 @@ void sbb_gauge_boot(sbb_gauge_boot_t *out)
     if (err != ESP_OK) {
         sbb_report_i2c_err(SBB_DEV_GAUGE, err);
         return;
+    }
+    /* A previous boot may have died between the last block commit and SOFT_RESET, leaving the
+     * gauge in CONFIG UPDATE (gauging suspended until its 240 s timeout [TRM §2.4.3]). Exit it
+     * now; ITPOR/DesignCapacity below then decide whether to rewrite. (review F4) */
+    if ((flags & SBB_GAUGE_FLAG_CFGUPMODE) != 0U) {
+        ESP_LOGW(TAG, "gauge found in CFGUPDATE at boot - sending SOFT_RESET");
+        err = ctrl_cmd(G_SUB_SOFT_RESET);
+        if (err == ESP_OK) {
+            err = wait_flags(SBB_GAUGE_FLAG_CFGUPMODE, false, G_CFGMODE_TIMEOUT_MS, &flags);
+        }
+        if (err == ESP_OK) {
+            err = read_word(G_EXT_DESIGN_CAPACITY, &dcap);
+        }
+        if (err != ESP_OK) {
+            sbb_report_i2c_err(SBB_DEV_GAUGE, err);
+            return;
+        }
     }
     const bool fresh_por = ((flags & SBB_GAUGE_FLAG_ITPOR) != 0U);
     const bool marker_ok = (dcap == (uint16_t)CONFIG_SBB_GAUGE_DESIGN_CAPACITY_MAH);
