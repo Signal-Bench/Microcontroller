@@ -4,14 +4,14 @@
  * Architecture
  *   sbb_init() (app_main context, fast, never aborts):
  *     1. GPIO14 (LTC2954 KILL) and GPIO2 (gauge PROG) -> input, no pulls (safe state).
- *     2. I2C0 bus, then TCA9534 init immediately (its port pins float until configured)
- *        and LED_G on.
+ *     2. I2C0 bus, then TCA9534 init immediately (its port pins float until configured).
+ *        USB present -> start in CHGDISP ("looks off", ring dark), else RUN with LED_G on.
  *     3. GPIO13 (PB_INT) falling-edge input, sbb_task (static), GPIO ISR -> task notify.
  *   sbb_task (prio 2, static stack):
  *     - gauge state machine: detect/boot (config download) -> poll; re-detect every
  *       CONFIG_SBB_GAUGE_RETRY_MS while absent (gauge is powered from the cell).
  *     - sbb_sleep_service(): 50 ms ticks; expander poll at 10 Hz, register verify at 1 Hz,
- *       LED patterns, button policy, status line. Runs during long gauge sequences too.
+ *       LED patterns, button policy (tap / 2 s hold, classified on release), status line. Runs during long gauge sequences too.
  *
  * Shared resources
  *   s_snap        : task writes, any task reads via sbb_get_snapshot(); s_snap_mux
@@ -59,6 +59,23 @@ static const char *TAG = "SBB";
 #define SBB_PB_IGNORE_AFTER_BOOT_MS 1000U
 #define SBB_POWEROFF_BLINK_MS    100U    /* 3 x (100 on + 100 off) = 600 ms */
 #define SBB_POWEROFF_GIVEUP_MS   3000U
+/* PB_INT tracks PB while the LTC2954 is ON and is released at the forced-off point,
+ * t_PD,MIN + t_PDT = 64 ms + 3.01 s (C55 = 470 nF) [LTC2954 DS p.6 INT pin, p.9 C_PDT eqn].
+ * A hold this long is the user's hard-off request; on USB it can only be honoured in
+ * firmware because Q8 keeps the rail up while USB5V is present. */
+#define SBB_PB_HOLD_OFF_MS       2000U
+/* Charge-complete evidence from the gauge when no CHG_DONE edge was seen (boot with USB in).
+ * BQ24232 VO(REG) 4.2 V, recharge at VRCH ~ VO(REG) - 100 mV, so a terminated cell rests
+ * above ~4.1 V. Below the clear level the cell cannot be full. */
+#define SBB_FULL_SET_MV          4050U
+#define SBB_FULL_CLEAR_MV        3900U
+#define SBB_FULL_EVIDENCE_MS     10000U  /* USB and /CHG-high stable this long */
+/* A /CHG release is only a termination if the cell looks terminated: in CV near VO(REG) and
+ * tapered (ITERM 19-28 mA, R7 = 3.65 kOhm). Pulling the cell mid-charge also releases /CHG
+ * with USB still in - that must not read as full (bench 2026-10-10). */
+#define SBB_FULL_EDGE_MIN_MV     4100U
+#define SBB_FULL_EDGE_MAX_MA     100
+#define SBB_KILL_CONFIRM_MS      1000U   /* USB absent this long before KILL */
 #define SBB_GAUGE_CFG_RETRY_MS   60000U  /* retry a failed config of a present 0x0421 gauge */
 #define SBB_STACK_LOG_MS         60000U
 #define SBB_LINE_MAX             192U
@@ -87,6 +104,12 @@ static uint32_t s_chg_last_change_ms;
 static uint32_t s_chg_edges[SBB_CHG_FAULT_EDGES];
 static uint32_t s_chg_edge_count;
 static uint32_t s_chg_edge_idx;
+static bool s_mode_decided;     /* boot mode (RUN vs CHGDISP) chosen from the first USB read */
+static bool s_pb_active;        /* press in progress (PB_INT edge seen, not yet released) */
+static uint32_t s_pb_start_ms;
+static bool s_pb_hold_done;
+static uint32_t s_usb_since;    /* when USB was last seen arriving */
+static bool s_full_inhibit;     /* gauge not believed for charge-full until USB out */
 
 /* ---------------- helpers ---------------- */
 uint32_t sbb_now_ms(void)
@@ -152,32 +175,95 @@ static bool usb_known_present(void)
     return s_work.exp_valid && s_work.usb_present;
 }
 
+/* ---------------- LED patterns ---------------- */
+static bool blink(uint32_t now, uint32_t half_period_ms)
+{
+    return ((now / half_period_ms) & 1U) == 0U;
+}
+
+/* LED_A: charger fault 4 Hz > [USB] charging 1 Hz > [USB] charge complete solid >
+ *        [battery] low battery (SOC1) 1 Hz > off */
+static bool amber_on(uint32_t now)
+{
+    if (s_work.charger_fault) {
+        return blink(now, 125U);
+    }
+    if (s_work.usb_present) {
+        if (s_work.charging) {
+            return blink(now, 500U);
+        }
+        return s_work.charge_full;
+    }
+    if (s_work.gauge_valid && ((s_work.flags & SBB_GAUGE_FLAG_SOC1) != 0U)) {
+        return blink(now, 500U);
+    }
+    return false;
+}
+
 /* ---------------- power-off ---------------- */
+/* CHGDISP = "looks off" while USB holds the rail up (Q8): ring off, amber shows charge state.
+ * KILL is NOT asserted here, so the LTC2954 stays ON and the next press still reaches PB_INT. */
 static void enter_chgdisp(void)
 {
     s_work.mode = SBB_MODE_CHGDISP;
     sbb_evt("CHGDISP");
 }
 
-static void do_poweroff(void)
+/* Presses that queued while the task was blocked (blink / kill wait) belong to that action:
+ * drop them so an impatient second tap does not undo it. (review M5) */
+static void drain_presses(void)
+{
+    (void)ulTaskNotifyTake(pdTRUE, 0);
+    s_btn_pending = false;
+    s_pb_active = false;
+}
+
+static void blink_ring3(void)
+{
+    for (uint32_t i = 0U; i < 3U; i++) {
+        (void)sbb_exp_set_leds(true, amber_on(sbb_now_ms()));
+        vTaskDelay(pdMS_TO_TICKS(SBB_POWEROFF_BLINK_MS));
+        (void)sbb_exp_set_leds(false, amber_on(sbb_now_ms()));
+        vTaskDelay(pdMS_TO_TICKS(SBB_POWEROFF_BLINK_MS));
+    }
+}
+
+static void note_usb_present(void)
+{
+    if (!s_work.usb_present) {
+        s_work.usb_present = true;
+        s_usb_since = sbb_now_ms();
+        sbb_evt("USB_IN");
+    }
+}
+
+/* /PGOOD also releases on input OVP or VIN < VBAT + VIN(DT) while USB5V may still hold Q8 on
+ * [SLUS821J Table 3], so KILL needs USB absent for SBB_KILL_CONFIRM_MS, not one sample.
+ * Read errors count as absent (expander dead: keep the old battery behaviour). (review M1) */
+static bool usb_seen_during_confirm(void)
 {
     sbb_exp_inputs_t in;
 
-    sbb_evt("POWEROFF");
-    console_flush();
-
-    for (uint32_t i = 0U; i < 3U; i++) {
-        (void)sbb_exp_set_leds(true, false);
-        vTaskDelay(pdMS_TO_TICKS(SBB_POWEROFF_BLINK_MS));
-        (void)sbb_exp_set_leds(false, false);
-        vTaskDelay(pdMS_TO_TICKS(SBB_POWEROFF_BLINK_MS));
+    for (uint32_t i = 0U; i < (SBB_KILL_CONFIRM_MS / SBB_EXP_POLL_MS); i++) {
+        if ((sbb_exp_read_inputs(&in) == ESP_OK) && in.usb_present) {
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(SBB_EXP_POLL_MS));
     }
+    return false;
+}
+
+static void kill_power(void)
+{
+    sbb_exp_inputs_t in;
+
     (void)sbb_exp_set_leds(false, false);
 
-    /* Last-moment re-check: USB plugged during the blink -> charge display instead. */
-    if ((sbb_exp_read_inputs(&in) == ESP_OK) && in.usb_present) {
-        s_work.usb_present = true;
+    /* USB present (or back) -> the rail stays up anyway: look off instead. */
+    if (usb_seen_during_confirm()) {
+        note_usb_present();
         enter_chgdisp();
+        drain_presses();
         return;
     }
     console_flush();
@@ -188,17 +274,75 @@ static void do_poweroff(void)
     (void)gpio_set_direction((gpio_num_t)SBB_PIN_PWR_KILL, GPIO_MODE_OUTPUT);
     vTaskDelay(pdMS_TO_TICKS(SBB_POWEROFF_GIVEUP_MS));
 
-    /* Still alive: rail fed from elsewhere (bench supply / debugger) or LTC2954 fault.
-     * Release KILL (100k pull-up) and resume normal operation. */
+    /* Still alive: rail fed from elsewhere (USB via Q8, bench supply, debugger) or LTC2954
+     * fault. Release KILL (100k pull-up). The LTC2954 is now off, so if USB is what kept us
+     * alive, look off - same state as a USB cold start - rather than RUN with every press
+     * invisible. (review M1) */
     (void)gpio_set_direction((gpio_num_t)SBB_PIN_PWR_KILL, GPIO_MODE_INPUT);
-    ESP_LOGE(TAG, "power-off did not take effect within %u ms; KILL released, resuming",
+    ESP_LOGE(TAG, "power-off did not take effect within %u ms; KILL released",
              (unsigned)SBB_POWEROFF_GIVEUP_MS);
-    s_work.mode = SBB_MODE_RUN;
+    if ((sbb_exp_read_inputs(&in) == ESP_OK) && in.usb_present) {
+        note_usb_present();
+        enter_chgdisp();
+    } else {
+        s_work.mode = SBB_MODE_RUN;
+    }
+    drain_presses();
 }
 
-static void handle_button(uint32_t now)
+#if CONFIG_SBB_POWEROFF_ON_SHORT_PRESS
+static void do_poweroff(void)
 {
-    if (now < SBB_PB_IGNORE_AFTER_BOOT_MS) {
+    sbb_evt("POWEROFF");
+    console_flush();
+    blink_ring3();
+    kill_power();
+}
+#endif
+
+/* ---------------- button: classified on release (review H1) ----------------
+ * PB_INT falls 32 ms into every press and tracks PB until release or the LTC2954 forced-off
+ * point (~3.1 s) [LTC2954 DS p.6 INT pin]. Acting on the edge would turn every hold into a
+ * tap first, so the edge only starts a press; the level is polled every service tick.
+ *   released before SBB_PB_HOLD_OFF_MS -> tap
+ *   still low at SBB_PB_HOLD_OFF_MS     -> hold (hard off), ring never lit */
+static void on_tap(void)
+{
+    if (s_work.mode == SBB_MODE_CHGDISP) {
+        s_work.mode = SBB_MODE_RUN;   /* looks-off -> on: ring solid */
+        sbb_evt("WAKE");
+        return;
+    }
+#if CONFIG_SBB_POWEROFF_ON_SHORT_PRESS
+    if (usb_known_present()) {
+        sbb_evt("POWEROFF");          /* same feedback as a real power-off ... */
+        blink_ring3();
+        enter_chgdisp();              /* ... but USB holds the rail up: look off instead */
+        drain_presses();
+        return;
+    }
+    do_poweroff();
+#else
+    ESP_LOGI(TAG, "power-off on short press disabled (CONFIG_SBB_POWEROFF_ON_SHORT_PRESS)");
+#endif
+}
+
+static void on_hold(void)
+{
+    if (s_work.mode == SBB_MODE_CHGDISP) {
+        return;                       /* already looks off */
+    }
+    sbb_evt("HOLD_OFF");
+    if (usb_known_present()) {
+        enter_chgdisp();              /* Q8 keeps the rail up: look off, no blink */
+        return;
+    }
+    kill_power();                     /* battery: off now (the LTC2954 would at ~3.1 s) */
+}
+
+static void press_begin(uint32_t now)
+{
+    if ((now < SBB_PB_IGNORE_AFTER_BOOT_MS) || s_pb_active) {
         return;
     }
     if (s_press_seen && ((now - s_last_press_ms) < SBB_PB_LOCKOUT_MS)) {
@@ -206,17 +350,28 @@ static void handle_button(uint32_t now)
     }
     s_press_seen = true;
     s_last_press_ms = now;
+    s_pb_active = true;
+    s_pb_start_ms = now;
+    s_pb_hold_done = false;
     sbb_evt("BTN press");
+}
 
-    if (usb_known_present()) {
-        enter_chgdisp();      /* never kill while charging */
+static void press_track(uint32_t now)
+{
+    if (!s_pb_active) {
         return;
     }
-#if CONFIG_SBB_POWEROFF_ON_SHORT_PRESS
-    do_poweroff();
-#else
-    ESP_LOGI(TAG, "power-off on short press disabled (CONFIG_SBB_POWEROFF_ON_SHORT_PRESS)");
-#endif
+    if (gpio_get_level((gpio_num_t)SBB_PIN_PB_INT) == 0) {
+        if (!s_pb_hold_done && ((now - s_pb_start_ms) >= SBB_PB_HOLD_OFF_MS)) {
+            s_pb_hold_done = true;
+            on_hold();
+        }
+        return;
+    }
+    s_pb_active = false;              /* released */
+    if (!s_pb_hold_done) {
+        on_tap();
+    }
 }
 
 /* ---------------- expander / charger ---------------- */
@@ -235,16 +390,62 @@ static void on_usb_change(bool present)
 {
     s_work.usb_present = present;
     if (present) {
+        s_usb_since = sbb_now_ms();
         sbb_evt("USB_IN");
     } else {
         sbb_evt("USB_OUT");
+        s_work.charge_full = false;
+        s_full_inhibit = false;
         if (s_work.mode == SBB_MODE_CHGDISP) {
 #if CONFIG_SBB_CHGDISP_POWEROFF_ON_USB_OUT
-            do_poweroff();
+            /* Already looked off: finish quietly, no second blink. If the LTC2954 was never
+             * turned on (USB-only cold start) the rail drops by itself and KILL is moot. */
+            sbb_evt("POWEROFF");
+            kill_power();
 #else
             s_work.mode = SBB_MODE_RUN;
 #endif
         }
+    }
+}
+
+/* Charge-complete latch (amber solid). One setter, so CHG_DONE prints once per latch. */
+static void set_charge_full(void)
+{
+    if (!s_work.charge_full && !s_full_inhibit) {
+        s_work.charge_full = true;
+        sbb_evt("CHG_DONE");
+    }
+}
+
+/* Set by the /CHG release (termination), or by gauge evidence when there was no edge to see
+ * (reset with USB long in). Every input connect starts a new charge cycle with /CHG low
+ * [SLUS821J 8.4.1.6], so the gauge is only believed once USB and /CHG-high have both been
+ * stable for SBB_FULL_EVIDENCE_MS (review M2). /CHG does not re-assert on a top-up recharge
+ * [SLUS821J Table 4], so only a sag, a fault or USB out clears it. A "full" cell reading
+ * below 3.9 V on USB is the no-cell phantom sawtooth: stop believing the gauge until USB out
+ * (review M3). */
+static void update_charge_full(uint32_t now)
+{
+    if (!s_work.usb_present || s_work.charging || s_work.charger_fault) {
+        s_work.charge_full = false;
+        return;
+    }
+    if (!s_work.gauge_valid) {
+        /* The gauge runs from the cell, so it always answers with a cell fitted. Silent
+         * gauge = no cell: never show full. */
+        s_work.charge_full = false;
+        return;
+    }
+    if (s_work.charge_full && (s_work.voltage_mv < SBB_FULL_CLEAR_MV)) {
+        s_work.charge_full = false;
+        s_full_inhibit = true;
+        return;
+    }
+    if (!s_work.charge_full && (s_work.voltage_mv >= SBB_FULL_SET_MV) && !s_chg_raw &&
+        ((now - s_chg_last_change_ms) >= SBB_FULL_EVIDENCE_MS) &&
+        ((now - s_usb_since) >= SBB_FULL_EVIDENCE_MS)) {
+        set_charge_full();
     }
 }
 
@@ -276,8 +477,22 @@ static void poll_expander(uint32_t now)
         s_chg_raw = in.chg_active;
         s_chg_last_change_ms = now;
         s_work.charging = in.chg_active;
+        if (!s_mode_decided) {
+            /* USB in at boot = the rail came up from USB, not the button: look off. */
+            s_mode_decided = true;
+            if (in.usb_present) {
+                s_work.mode = SBB_MODE_CHGDISP;
+            }
+        } else if ((s_work.mode == SBB_MODE_CHGDISP) && !in.usb_present) {
+            /* sbb_init saw USB but it is gone now and we are still alive: the button turned
+             * us on. Never sit looking off on battery. (review M4) */
+            s_work.mode = SBB_MODE_RUN;
+        }
         if (in.usb_present) {
             on_usb_change(true);
+        }
+        if (s_work.mode == SBB_MODE_CHGDISP) {
+            sbb_evt("CHGDISP");
         }
         if (in.chg_active) {
             sbb_evt("CHG_START");
@@ -318,34 +533,26 @@ static void poll_expander(uint32_t now)
         if (s_work.charging) {
             sbb_evt("CHG_START");
         } else if (s_work.usb_present) {
-            sbb_evt("CHG_DONE");   /* /CHG released with input still valid = termination */
+            /* /CHG released with input still valid: termination, or the cell was removed */
+            if (s_work.gauge_valid && (s_work.voltage_mv >= SBB_FULL_EDGE_MIN_MV) &&
+                (s_work.current_ma <= SBB_FULL_EDGE_MAX_MA)) {
+                set_charge_full();
+            }
         } else {
             /* input removed: reported as USB_OUT, not CHG_DONE */
         }
     }
+    update_charge_full(now);
 }
 
 static void update_leds(uint32_t now)
 {
-    bool g;
-    bool a;
-
     if (!s_work.exp_valid) {
         return;
     }
-    /* LED_G: power/run - solid in RUN, 1 Hz blink in charge-display mode */
-    g = (s_work.mode == SBB_MODE_CHGDISP) ? (((now / 500U) & 1U) == 0U) : true;
-    /* LED_A priority: charger fault 4 Hz > charging solid > low battery (SOC1) 1 Hz > off */
-    if (s_work.charger_fault) {
-        a = (((now / 125U) & 1U) == 0U);
-    } else if (s_work.charging) {
-        a = true;
-    } else if (s_work.gauge_valid && ((s_work.flags & SBB_GAUGE_FLAG_SOC1) != 0U)) {
-        a = (((now / 500U) & 1U) == 0U);
-    } else {
-        a = false;
-    }
-    esp_err_t err = sbb_exp_set_leds(g, a);
+    /* LED_G (button ring): solid in RUN, off while looking off (CHGDISP) */
+    const bool g = (s_work.mode == SBB_MODE_RUN);
+    esp_err_t err = sbb_exp_set_leds(g, amber_on(now));
     if (err != ESP_OK) {
         sbb_report_i2c_err(SBB_DEV_EXP, err);
     }
@@ -387,8 +594,9 @@ static void service(void)
 
     if (s_btn_pending) {
         s_btn_pending = false;
-        handle_button(now);
+        press_begin(now);
     }
+    press_track(now);
     if ((now - s_t_exp_poll) >= SBB_EXP_POLL_MS) {
         s_t_exp_poll = now;
         poll_expander(now);
@@ -603,8 +811,17 @@ esp_err_t sbb_init(void)
     if (err == ESP_OK) {
         err = sbb_exp_init();
         if (err == ESP_OK) {
+            sbb_exp_inputs_t in;
             s_work.exp_valid = true;
-            err = sbb_exp_set_leds(true, false);   /* LED_G = running */
+            /* USB in at boot = rail up from USB, not the button: start looking off, so the
+             * ring never flashes on a USB plug-in. Undecided reads defer to the first poll. */
+            if (sbb_exp_read_inputs(&in) == ESP_OK) {
+                s_mode_decided = true;
+                if (in.usb_present) {
+                    s_work.mode = SBB_MODE_CHGDISP;
+                }
+            }
+            err = sbb_exp_set_leds(s_work.mode == SBB_MODE_RUN, false);   /* ring on only in RUN */
         }
         if (err != ESP_OK) {
             sbb_report_i2c_err(SBB_DEV_EXP, err);

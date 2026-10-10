@@ -40,7 +40,7 @@ extern "C" {
 
 typedef enum {
     SBB_MODE_RUN = 0,      /* normal operation */
-    SBB_MODE_CHGDISP = 1,  /* user asked for off while USB present: charge-display mode */
+    SBB_MODE_CHGDISP = 1,  /* "looks off" while USB holds the rail up: ring off, amber = charge state */
 } sbb_mode_t;
 
 typedef enum {
@@ -80,6 +80,7 @@ typedef struct {
     bool     charging;            /* BQ24232 /CHG asserted (debounced) */
     bool     usb_present;         /* BQ24232 /PGOOD asserted (debounced) */
     bool     charger_fault;       /* /CHG flashing ~2 Hz = safety-timer fault */
+    bool     charge_full;         /* USB in, charge terminated (CHG_DONE edge or VBAT >= 4.05 V) */
 
     sbb_mode_t mode;
 } sbb_snapshot_t;

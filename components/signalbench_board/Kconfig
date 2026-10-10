@@ -28,24 +28,28 @@ menu "SignalBench board (Charles)"
         bool "Swap LED expander bits (LED_G on P1, LED_A on P0)"
         default n
         help
-            Default: P0 = LED_G (power/run), P1 = LED_A (charging). Enable if the
+            Default: P0 = LED_G (button ring, power/run), P1 = LED_A (charge). Enable if the
             physical LEDs on J6 turn out to be the other way round.
 
     config SBB_POWEROFF_ON_SHORT_PRESS
-        bool "Short power-button press powers the board off (when USB absent)"
+        bool "Short power-button press turns the board off"
         default y
         help
-            Short press with USB absent: blink LED_G 3x, then drive LTC2954 KILL
-            (GPIO14) low. With USB present the board enters charge-display mode
-            instead. A ~3 s hold always forces power off in hardware.
+            Short press while running: blink LED_G 3x, then
+            - USB absent: drive LTC2954 KILL (GPIO14) low -> power off.
+            - USB present: enter CHGDISP ("looks off": ring dark, amber shows
+              charge state). Q8 holds the rail up while USB5V is present, so a
+              real power-off is impossible; KILL is not asserted, so the next
+              press still reaches PB_INT and wakes the board.
+            A ~3.1 s hold always forces power off in hardware (battery only).
 
     config SBB_CHGDISP_POWEROFF_ON_USB_OUT
-        bool "Power off when USB is removed while in charge-display mode"
+        bool "Power off when USB is removed while looking off (CHGDISP)"
         depends on SBB_POWEROFF_ON_SHORT_PRESS
         default y
         help
-            Charge-display mode is entered because the user asked for power-off
-            while charging; removing USB then completes that request.
+            The board was looking off because USB held the rail up; removing USB
+            completes the power-off (KILL low, no second blink).
 
     config SBB_GAUGE_FORCE_RECONFIG
         bool "Force BQ27411 data-memory reconfiguration on every boot"

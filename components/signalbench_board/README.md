@@ -34,27 +34,50 @@ this component leaves it unchanged.
 
 ## Behaviour
 
-* **LEDs.** The defaults are P0 = LED_G and P1 = LED_A. Set `CONFIG_SBB_LED_SWAP` if they
-  turn out to be reversed on J6.
-  * LED_G is solid while running and blinks at 1 Hz in charge-display mode.
-  * LED_A follows a priority order:
-    1. Charger safety-timer fault (/CHG flashing at about 2 Hz): blinks at 4 Hz.
-    2. Charging: solid.
-    3. Gauge SOC1 flag set (low battery): blinks at 1 Hz.
-    4. Otherwise: off.
-* **Short press with USB present.** The board enters charge-display mode (CHGDISP) and does
-  not power off. With `CONFIG_SBB_CHGDISP_POWEROFF_ON_USB_OUT` (default y), unplugging USB
-  then powers it off.
-* **Short press with USB absent.** The board logs `POWEROFF`, blinks LED_G 3 times
-  (600 ms), turns the LEDs off and checks USB once more. It then drives KILL low.
-  * If the board is still alive after 3 s, KILL is released and the board resumes. This
-    happens when it is powered from a bench supply or debugger.
-  * Holding the button for about 3 s always forces power off in hardware.
+* **States.** Charles's scheme (2026-10-10):
+  * **Battery only, off:** both LEDs dark (no +3V3 without the LTC2954).
+  * **RUN:** button ring (LED_G) solid.
+  * **CHGDISP = "looks off" on USB:** ring dark. USB5V turns Q8 on, which holds the
+    system rail up in parallel with the LTC2954 (R67 → Q8 → GATE_DRV → Q6), so with
+    USB in the board can never really be off. The firmware presents off instead.
+  * **Boot with USB present** starts in CHGDISP: the rail came up from USB, not the button.
+    If USB has gone by the first expander poll and the board is still alive, it switches to RUN.
+* **Amber (LED_A), same in RUN and CHGDISP:**
+  1. Charger safety-timer fault (/CHG flashing at about 2 Hz): blinks at 4 Hz.
+  2. USB in, charging: blinks at 1 Hz.
+  3. USB in, charge complete: solid (`CHG_DONE`, printed once per latch). Set by the /CHG
+     release at termination, or from the gauge (VBAT ≥ 4.05 V) once USB and /CHG-high have
+     both been stable for 10 s, which covers a reset with USB long in. A /CHG release only
+     counts if the gauge agrees (VBAT ≥ 4.10 V, I ≤ 100 mA): pulling the cell mid-charge also
+     releases /CHG with USB in. A silent gauge (no cell) clears it. /CHG does not
+     re-assert on a top-up recharge (SLUS821J Table 4), so it clears only on USB out, a
+     charger fault, or VBAT < 3.9 V. A "full" cell below 3.9 V on USB is the no-cell phantom,
+     so the gauge is then ignored for this until USB out.
+  4. Battery only, gauge SOC1 (low battery): blinks at 1 Hz.
+  5. Otherwise: off.
+* **Button.** PB_INT falls 32 ms into every press and follows the button until release or
+  the LTC2954 forced off (~3.1 s: 64 ms + C55 470 nF × 6.4 s/µF). The edge only starts a
+  press; it is **classified on release**, so a hold is never mistaken for a tap.
+  * **Tap (released before 2 s):**
+    * CHGDISP → `WAKE`, RUN, ring solid.
+    * RUN, USB absent → `POWEROFF`, ring blinks 3 times (600 ms), then KILL once USB has been
+      absent for 1 s. If the board is still alive 3 s later, KILL is released and it resumes
+      (looks off if USB is what kept it alive, RUN otherwise).
+    * RUN, USB present → `POWEROFF`, ring blinks 3 times, then `CHGDISP`. KILL is not asserted,
+      so the LTC2954 stays on and the next tap still produces PB_INT.
+    * Presses during the blink or the kill wait are discarded.
+  * **Hold (still pressed at 2 s), RUN:** `HOLD_OFF`, ring off immediately, no blink. USB
+    present → `CHGDISP`; battery → KILL. In CHGDISP a hold does nothing.
+  * **CHGDISP, USB unplugged:** `POWEROFF` and KILL (after the same 1 s confirmation), no
+    second blink.
+  * Turn-on from battery needs a hold of ~0.56 s (32 ms + C54 82 nF × 6.4 s/µF ≈ 557 ms).
 * **Presses that are never seen.** The LTC2954 asserts PB_INT only while its controller is
-  ON. A board cold-started from USB alone produces no interrupt on a short press; a hold of
-  1 s or more silently turns the controller on. So "short press with USB present → CHGDISP"
-  only happens after the board was turned on with the button. Presses within 1 s of boot are
-  also ignored, which covers the LTC2954 turn-on blanking window.
+  ON. Two ways to end up looking off with it OFF: USB plugged into an off board, and a
+  ≥ 3.1 s hold while on USB. There the first press is invisible: a tap does nothing, and a
+  ~0.56 s hold turns the controller on silently. **To wake from looking off: tap; if nothing
+  happens, hold ~0.6 s, release, then tap** (accepted 2026-10-10). Presses within 1 s of boot
+  are ignored (LTC2954 turn-on blanking). Any reset while on USB (flash, panic, watchdog,
+  brown-out) comes back looking off.
 * **No cell temperature sensor.** The OT/UT flags and TDIE come from the gauge **die**
   sensor.
 * **Gauge absent / phantom cell.** U3's BAT pin is on the cell node (J2.2), which R13 joins to the
@@ -103,13 +126,14 @@ All of these lines are written with `printf`, so they still appear after
 SBB t=<s> VBAT=<mV>mV I=<mA>mA SOC=<%>% RM=<mAh>mAh FCC=<mAh>mAh TDIE=<C.d>C CHG=<0|1> USB=<0|1> FLAGS=0x<HHHH> MODE=<RUN|CHGDISP>
 SBB t=<s> VBAT=NAmV I=NAmA SOC=NA% RM=NAmAh FCC=NAmAh TDIE=NAC CHG=<0|1> USB=<0|1> FLAGS=0xNA MODE=<..>   (gauge absent)
 SBB EVT BOOT gauge_cfg=<WRITTEN|KEPT|FAILED> devtype=0x<HHHH> chem=0x<HHHH> dm=0x<HH> dcap=<mAh>
-SBB EVT BTN press | POWEROFF | CHGDISP | CHG_START | CHG_DONE | CHG_FAULT | USB_IN | USB_OUT
+SBB EVT BTN press | POWEROFF | CHGDISP | WAKE | HOLD_OFF | CHG_START | CHG_DONE | CHG_FAULT | USB_IN | USB_OUT
 SBB EVT I2C_ERR dev=<GAUGE|EXP> err=<esp_err name>
 ```
 
 * Hex digits are upper-case.
 * The status line is printed every `CONFIG_SBB_STATUS_PERIOD_MS` (2 s).
-* At boot, an already-present USB or an active charge is reported as `USB_IN` / `CHG_START`.
+* At boot, an already-present USB or an active charge is reported as `USB_IN` / `CHG_START`,
+  and a USB boot as `CHGDISP`.
 * `BOOT` is printed once at boot, and again whenever the gauge is (re)detected.
 * In Jason's raw hex/binary FPGA console modes, these lines are interleaved with the raw
   dump.
