@@ -1,0 +1,41 @@
+# can-battery-test build profile (Charles, 2026-10-11): FPGA CAN+UART records -> BLE TLVs,
+# battery frames, SOCF shutdown. validation/battery_can_chain/CONTRACT.md.
+# Used ONLY by the build_can build; never touches ./sdkconfig or sdkconfig.pre-fpga-test:
+#   idf.py -B build_can -D SDKCONFIG=$PWD/build_can/sdkconfig \
+#          -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.can-battery-test.defaults" build
+# (sdkconfig.defaults.esp32h2 is applied automatically after sdkconfig.defaults.)
+
+# FPGA payload = sniffer records: CAN 20 B (-> TLVs 0x40-0x44) + UART 8 B (-> 0x50-0x54), 0x03 drops.
+CONFIG_SIGNALBENCH_SPI_LIVE_FPGA=y
+CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS=y
+# CONFIG_SIGNALBENCH_FPGA_SPI_CHECK_COUNTER is not set
+
+# FPGA logic core assumed at the 12 MHz board oscillator (no PLL) -> SCK <= core/8 = 1.5 MHz.
+# 1 MHz SCK is the rate the board-2 link test passed at (EVT0 2026-10-09).
+CONFIG_SIGNALBENCH_FPGA_CORE_CLOCK_HZ=12000000
+CONFIG_SIGNALBENCH_FPGA_SPI_CLOCK_HZ=1000000
+# 512-byte reads: 488 B payload = 24.4 records per read (4.1 ms at 1 MHz); every 10 ms, or
+# back to back while the FPGA has more -> link ceiling ~5,500 records/s, 2.7x the 2,000/s target.
+CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES=512
+CONFIG_SIGNALBENCH_FPGA_SPI_POLL_PERIOD_MS=10
+CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_DECODED=y
+# CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_MIRROR_RAW_HEX is not set
+
+# Board pins, defect F1 workaround: original RT_MOSI pad is dead (U11 pad 28 = NC), so MOSI
+# runs on GPIO22 (FPGA_IRQn net -> FPGA pin 48). SCK GPIO10 (shared with LCD), MISO GPIO11,
+# CS GPIO27 (USB D+ pad: USB Serial/JTAG must be off and the pad reclaimed - finding F2).
+CONFIG_SIGNALBENCH_FPGA_SPI_PIN_PROFILE_CUSTOM=y
+CONFIG_SIGNALBENCH_FPGA_SPI_SCK_GPIO=10
+CONFIG_SIGNALBENCH_FPGA_SPI_MOSI_GPIO=22
+CONFIG_SIGNALBENCH_FPGA_SPI_MISO_GPIO=11
+CONFIG_SIGNALBENCH_FPGA_SPI_CSN_GPIO=27
+CONFIG_SIGNALBENCH_FPGA_SPI_ALLOW_USB_PAD_RECLAIM=y
+# CONFIG_USJ_ENABLE_USB_SERIAL_JTAG is not set
+
+# UART channel bauds: must match the FPGA build's UART0/1/2_BAUD (CONTRACT.md section 5).
+CONFIG_SIGNALBENCH_FPGA_UART0_BAUD=115200
+CONFIG_SIGNALBENCH_FPGA_UART1_BAUD=115200
+CONFIG_SIGNALBENCH_FPGA_UART2_BAUD=115200
+
+# Battery SB frame period (CONTRACT.md: every 5 s).
+CONFIG_SBB_BATT_REPORT_PERIOD_MS=5000

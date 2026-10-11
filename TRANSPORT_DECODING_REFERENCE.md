@@ -482,3 +482,64 @@ Recommended behavior on unknown data:
 | `0x42` | CAN Data | Var | CAN payload bytes |
 | `0x50` | UART Baud | 4 | Baud, LE |
 | `0x51` | UART Data | Var | ASCII UART payload |
+
+## 11. Sniffer records over BLE (can-battery-test build)
+
+Source of truth: `validation/battery_can_chain/CONTRACT.md` (SignalBench repo).
+Built when `CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS=y`. Sequence numbers are
+per transport (CAN, UART and System each count independently). Receivers must
+skip unknown TLV types.
+
+### CAN (Transport `0x03`): one or more record groups, each starting with `0x40`
+
+| TLV | Len | Content |
+| --- | --- | --- |
+| `0x03` Overflow | 2 | after the transport TLV, only when nonzero: link records dropped since the previous SB frame, LE (ceil(dropped link samples / 10)) |
+| `0x40` CAN ID | 4 | LE, 29-bit right-justified |
+| `0x41` CAN DLC | 1 | 0..8 (wire DLC 9..15 reported as 8) |
+| `0x42` CAN Data | dlc | omitted when DLC 0 or RTR |
+| `0x43` CAN Status | 2 | byte0 = FPGA flags `{ide, rtr, overload, ack_ok, crc_ok, err[2:0]}`; byte1 bit0 = record dropped, bit1 = link dropped since previous SB frame |
+| `0x44` CAN Timestamp | 4 | bit times since FPGA reset, LE |
+
+Example (seq 7, ID 0x123, DLC 8):
+
+```text
+53 42 01 00 07 00 20 00  01 01 03  40 04 23 01 00 00  41 01 08
+42 08 11 22 33 44 55 66 77 88  43 02 18 00  44 04 45 23 01 00
+```
+
+### UART (Transport `0x04`): one or more run groups, each starting with `0x52`
+
+| TLV | Len | Content |
+| --- | --- | --- |
+| `0x03` Overflow | 2 | as for CAN |
+| `0x52` UART Channel | 1 | 0 = RS-232 RX_IN (P1.7), 1 = RS-232 TX_IN (P1.8), 2 = RS-485 (P1.3/P1.4) |
+| `0x50` UART Baud | 4 | LE, per channel (inside the group) |
+| `0x54` UART Timestamp | 4 | us since FPGA reset of the run's first byte, LE |
+| `0x51` UART Data | n | consecutive bytes of that channel |
+| `0x53` UART Status | 1 | only when nonzero: bit0 framing error on last byte, bit1 break (last byte, 0x00), bit2 records dropped before the run |
+
+A run ends on a channel change, a framing error or break, a dropped record,
+a start-to-start gap > 11 byte times (idle > 10 byte times), 255 bytes, or a
+full packet.
+
+```text
+53 42 01 00 05 00 3B 00  01 01 04
+52 01 00  50 04 00 C2 01 00  54 04 E8 03 00 00  51 02 48 69
+52 01 01  50 04 80 25 00 00  54 04 B0 04 00 00  51 02 4F 4B
+52 01 00  50 04 00 C2 01 00  54 04 FC 08 00 00  51 01 21
+```
+
+### System (Transport `0x10`): battery status, every 5 s and once before SOCF power-off
+
+| TLV | Len | Content (LE) |
+| --- | --- | --- |
+| `0xB0` Battery Status | 16 | u32 uptime_ms, u16 vbat_mV, i16 current_mA (+ = charging), u8 soc_pct, u16 rm_mAh, u16 fcc_mAh, u16 gauge_flags, u8 state |
+
+state: 0 normal, 1 SOC1 low, 2 SOCF shutting down now, 3 on USB, 0xFF gauge
+invalid. Unreadable fields: 0xFFFF / 0x7FFF / 0xFF.
+
+```text
+53 42 01 00 02 00 15 00  01 01 10  B0 10
+45 23 01 00  80 0E  06 FF  39  80 02  7E 04  89 01  00
+```

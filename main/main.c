@@ -21,6 +21,8 @@
 #include "sbb.h"
 #include "sdkconfig.h"
 #include "fpga_spi_live/signalbench_fpga_spi_frame.h"
+#include "fpga_spi_live/signalbench_link_records.h"
+#include "signalbench_battery_frame.h"
 
 #ifndef CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX
 #define CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX 0
@@ -34,8 +36,15 @@
 #define CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_MIRROR_RAW_HEX 0
 #endif
 
+#ifndef CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS
+#define CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS 0
+#endif
+
 #define APP_ID_PLACEHOLDER 0
 #define DATA_CHUNK_SIZE 244
+// LE Data Length Extension: 251-byte LL payload = one 244-byte notification
+// (+3 ATT +4 L2CAP) per LL packet instead of ~10 fragments.
+#define BLE_DLE_TX_OCTETS 251
 #define ADV_CONFIG_FLAG (1u << 0)
 #define SCAN_RSP_CONFIG_FLAG (1u << 1)
 
@@ -94,6 +103,12 @@ static bool notify_congested = false;
 static bool adv_data_configured = false;
 static uint8_t adv_config_done = 0;
 static uint16_t gatt_mtu = 23;
+// Largest L2CAP free-buffer count seen on this connection: when the current
+// count is back at it, the host queue is empty (sb_ble_tx_flushed). Written by
+// the sending tasks; a stale value only makes the flush wait end early, and
+// that wait is bounded (1 s) by the caller.
+static volatile uint16_t ble_sendable_max = 0;
+static uint16_t battery_frame_seq = 0;   // Transport 0x10 has its own sequence space
 
 static const uint16_t primary_service_uuid = ESP_GATT_UUID_PRI_SERVICE;
 static const uint16_t character_declaration_uuid = ESP_GATT_UUID_CHAR_DECLARE;
@@ -132,13 +147,26 @@ bool sb_ble_stream_ready(void)
     if (!is_connected || !notify_enabled || gatt_if_for_notify == ESP_GATT_IF_NONE) {
         return false;
     }
-#if CONFIG_SIGNALBENCH_SPI_LIVE_FPGA
+#if CONFIG_SIGNALBENCH_SPI_LIVE_FPGA && CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS
+    // CAN records are packed to whatever the MTU allows; only refuse an MTU
+    // that cannot carry one worst-case record (and so before the exchange).
+    if (gatt_mtu < SB_CAN_FRAME_MIN_LEN + 3u) {
+        return false;
+    }
+#elif CONFIG_SIGNALBENCH_SPI_LIVE_FPGA
     if (sb_stream_manager_get_active() == SB_BUS_SPI &&
         gatt_mtu < SB_SPI_FRAME_OVERHEAD + SB_FPGA_SPI_CHUNK_LEN + 3u) {
         return false;
     }
 #endif
     return true;
+}
+
+// Largest frame sb_ble_send_data_stream() accepts now: ATT MTU - 3, capped.
+static size_t sb_ble_max_payload(void)
+{
+    size_t max_payload = (gatt_mtu > 3) ? (size_t)(gatt_mtu - 3) : 20u;
+    return (max_payload > DATA_CHUNK_SIZE) ? DATA_CHUNK_SIZE : max_payload;
 }
 
 bool sb_ble_send_data_stream(const uint8_t *data, size_t len)
@@ -162,6 +190,19 @@ bool sb_ble_send_data_stream(const uint8_t *data, size_t len)
         return false;
     }
 
+    // Host flow control (as the IDF throughput example): refuse while L2CAP
+    // has no free buffer for this link, so a refused frame stays with the
+    // caller (and its FPGA data unacked) instead of piling up in the BTC queue.
+    const uint16_t sendable = esp_ble_get_cur_sendable_packets_num(conn_id_for_notify);
+    if (sendable > ble_sendable_max) {
+        ble_sendable_max = sendable;
+    }
+    if (sendable == 0) {
+        return false;
+    }
+
+    // need_confirm = false: a NOTIFICATION (no per-packet ATT confirmation),
+    // matching the characteristic's NOTIFY property and CCCD value 0x0001.
     err = esp_ble_gatts_send_indicate(
         gatt_if_for_notify,
         conn_id_for_notify,
@@ -171,6 +212,41 @@ bool sb_ble_send_data_stream(const uint8_t *data, size_t len)
         false
     );
     return err == ESP_OK;
+}
+
+// ---- Battery SB frame transport for signalbench_board (CONTRACT.md section 2) ----
+// Called from sbb_task only.
+static bool sb_ble_send_battery(const sbb_battery_report_t *report)
+{
+    uint8_t frame[SB_BATTERY_FRAME_LEN];
+    const size_t len = sb_battery_encode_frame(frame, sizeof(frame), battery_frame_seq, report);
+
+    if (len == 0 || !sb_ble_send_data_stream(frame, len)) {
+        return false;
+    }
+    battery_frame_seq++;
+    return true;
+}
+
+// True when nothing is left in the host BLE queue (or nothing can be sent).
+// Packets already handed to the controller are not visible here; the caller
+// adds a short grace period for those.
+static bool sb_ble_tx_flushed(void)
+{
+    if (!is_connected || gatt_if_for_notify == ESP_GATT_IF_NONE) {
+        return true;
+    }
+    const uint16_t sendable = esp_ble_get_cur_sendable_packets_num(conn_id_for_notify);
+    if (sendable > ble_sendable_max) {
+        ble_sendable_max = sendable;
+    }
+    return ble_sendable_max > 0 && sendable >= ble_sendable_max;
+}
+
+// Final SOCF frame: stop the CAN stream so it does not compete for buffers.
+static void sb_ble_prepare_shutdown(void)
+{
+    sb_stream_manager_set_enable(false);
 }
 
 static void start_advertising_if_ready(void)
@@ -284,9 +360,17 @@ static void app_main_original_backup(void)
     sb_stream_output_t output = {
         .tx = sb_ble_send_data_stream,
         .is_ready = sb_ble_stream_ready,
+        .max_len = sb_ble_max_payload,
     };
     sb_stream_manager_init(&output);
     (void)sb_stream_manager_select(SB_BUS_SPI);
+
+    const sbb_report_sink_t battery_sink = {
+        .send = sb_ble_send_battery,
+        .flushed = sb_ble_tx_flushed,
+        .prepare_shutdown = sb_ble_prepare_shutdown,
+    };
+    sbb_set_report_sink(&battery_sink);
 }
 
 void app_main(void)
@@ -330,6 +414,12 @@ static void esp_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *par
             break;
         }
         ESP_LOGI(CONN_TAG, "Advertising stop successfully");
+        break;
+    case ESP_GAP_BLE_SET_PKT_LENGTH_COMPLETE_EVT:
+        ESP_LOGI(CONN_TAG, "Data length update, status %d, rx_len %u, tx_len %u",
+                 param->pkt_data_length_cmpl.status,
+                 (unsigned)param->pkt_data_length_cmpl.params.rx_len,
+                 (unsigned)param->pkt_data_length_cmpl.params.tx_len);
         break;
     case ESP_GAP_BLE_UPDATE_CONN_PARAMS_EVT:
         ESP_LOGI(CONN_TAG, "Connection params update, status %d, conn_int %d, latency %d, timeout %d",
@@ -376,9 +466,13 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
         notify_enabled = false;
         notify_congested = false;
         gatt_mtu = 23;
+        ble_sendable_max = 0;
         conn_id_for_notify = param->connect.conn_id;
         gatt_if_for_notify = gatts_if;
         esp_ble_gap_update_conn_params(&conn_params);
+        if (esp_ble_gap_set_pkt_data_len(param->connect.remote_bda, BLE_DLE_TX_OCTETS) != ESP_OK) {
+            ESP_LOGW(CONN_TAG, "data length extension request failed");
+        }
         break;
     case ESP_GATTS_MTU_EVT:
         gatt_mtu = param->mtu.mtu;
@@ -401,6 +495,7 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
         notify_enabled = false;
         notify_congested = false;
         gatt_mtu = 23;
+        ble_sendable_max = 0;
         gatt_if_for_notify = ESP_GATT_IF_NONE;
         start_advertising_if_ready();
         break;
