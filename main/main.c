@@ -18,6 +18,7 @@
 #include "esp_gatt_common_api.h"
 
 #include "signalbench_stream_manager.h"
+#include "sbb.h"
 #include "sdkconfig.h"
 #include "fpga_spi_live/signalbench_fpga_spi_frame.h"
 
@@ -290,6 +291,7 @@ static void app_main_original_backup(void)
 
 void app_main(void)
 {
+    (void)sbb_init();
     configure_console_for_raw_dump();
     app_main_original_backup();
 }
