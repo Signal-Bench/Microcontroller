@@ -665,21 +665,18 @@ static size_t rec_output_max_len(void)
     return max;
 }
 
-// Overflow TLV value. The FPGA counts dropped link SAMPLES and records differ
-// in size (CAN 10, UART 4 samples), so the record count is not knowable
-// exactly: report ceil(samples / 10), i.e. at least 1 for any drop and the
-// exact count when only CAN records were lost. The exact sample total is in
-// the console stats line (fpga_dropped).
+// Overflow TLV value. With the can_frame_link_board gateware the frame header's
+// `dropped` counts whole RECORDS of any type (README "What the ESP must handle"),
+// so drop_samples holds a record count despite its name and is reported as-is.
 static uint16_t rec_overflow_value(void)
 {
-    const uint32_t r = (s_rec.drop_samples + SB_CAN_REC_SAMPLES - 1u) / SB_CAN_REC_SAMPLES;
+    const uint32_t r = s_rec.drop_samples;
     return (r > 0xFFFFu) ? 0xFFFFu : (uint16_t)r;
 }
 
 static void rec_overflow_reported(uint16_t ovf)
 {
-    const uint32_t samples = (uint32_t)ovf * SB_CAN_REC_SAMPLES;
-    s_rec.drop_samples = (samples >= s_rec.drop_samples) ? 0u : (s_rec.drop_samples - samples);
+    s_rec.drop_samples = ((uint32_t)ovf >= s_rec.drop_samples) ? 0u : (s_rec.drop_samples - ovf);
 }
 
 // resynced: the stream position jumped (first sync or FPGA restart / ACK_REJECTED).

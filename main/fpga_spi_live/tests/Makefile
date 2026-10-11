@@ -5,7 +5,7 @@ LINK_TARGET = ../../../build/test_fpga_link
 REC_TARGET = ../../../build/test_link_records
 SBB_INC = ../../../components/signalbench_board/include
 # FPGA testbench vectors with CAN/UART records, if the FPGA side has produced them.
-REC_VECTORS ?= $(wildcard ../../../../../fpga_bringup/can_frame_link_board/frames_vectors.txt)
+REC_VECTORS ?= $(wildcard ../../../../../fpga_bringup/can_frame_link_board/frames_vectors_esp.txt)
 
 .PHONY: test
 test: $(TARGET) $(LINK_TARGET) $(REC_TARGET)

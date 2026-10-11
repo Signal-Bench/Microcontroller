@@ -526,6 +526,10 @@ static int replay_vectors(const char *path)
     fclose(f);
     printf("vectors: %zu CAN + %zu UART expected, %zu + %zu decoded, %zu mismatches, %u resyncs\n",
            nec, neu, gotc, gotu, mism, (unsigned)p.stats.resyncs);
+    if (nec + neu == 0) {
+        printf("vectors: %s has no C/U record lines - wrong format?\n", path);
+        return 1;
+    }
     return (mism == 0 && gotc == nec && gotu == neu) ? 0 : 1;
 }
 
