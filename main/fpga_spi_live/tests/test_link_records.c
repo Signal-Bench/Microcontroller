@@ -300,6 +300,11 @@ static void test_uart_gap_and_full(void)
     const sb_uart_record_t slow[2] = { ur(1, 'p', 0), ur(1, 'q', 11000) };
     len = sb_uart_encode_frame(out, 244, 0, BAUD, slow, 2, 0, &packed);
     CHECK(len == 11 + 17 + 2);
+    // 9600 baud (the production setting, CONTRACT.md section 6): idle > 10 byte times
+    // (10.4 ms) splits the run - 11500 us start-to-start breaks.
+    const sb_uart_record_t slow_gap[2] = { ur(1, 'p', 0), ur(1, 'q', 11500) };
+    len = sb_uart_encode_frame(out, 244, 0, BAUD, slow_gap, 2, 0, &packed);
+    CHECK(len == 11 + (17 + 1) + (17 + 1) && packed == 2);
 
     // Timestamp wrap (2^32 us): delta computed mod 2^32.
     const sb_uart_record_t wrap[2] = { ur(0, 'w', 0xFFFFFFF0u), ur(0, 'x', 0x00000040u) };

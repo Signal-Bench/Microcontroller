@@ -92,7 +92,7 @@ menu "SignalBench FPGA SPI Live Bring-up"
         int "UART channel 0 baud (RS-232 RX_IN, P1.7) - must match FPGA UART0_BAUD"
         depends on SIGNALBENCH_FPGA_PAYLOAD_RECORDS
         range 300 1000000
-        default 115200
+        default 9600
         help
             Sent as TLV 0x50 in every channel-0 run group and used for the
             run-break gap rule (> 10 idle byte times). The FPGA decodes at its
@@ -102,13 +102,13 @@ menu "SignalBench FPGA SPI Live Bring-up"
         int "UART channel 1 baud (RS-232 TX_IN, P1.8) - must match FPGA UART1_BAUD"
         depends on SIGNALBENCH_FPGA_PAYLOAD_RECORDS
         range 300 1000000
-        default 115200
+        default 9600
 
     config SIGNALBENCH_FPGA_UART2_BAUD
         int "UART channel 2 baud (RS-485, P1.3/P1.4) - must match FPGA UART2_BAUD"
         depends on SIGNALBENCH_FPGA_PAYLOAD_RECORDS
         range 300 1000000
-        default 115200
+        default 9600
 
     choice SIGNALBENCH_FPGA_SPI_PIN_PROFILE
         prompt "FPGA SPI pin profile"

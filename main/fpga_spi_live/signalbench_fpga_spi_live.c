@@ -601,13 +601,13 @@ static void fpga_spi_live_task(void *arg)
 // ---------------------------------------------------------------------------
 
 #ifndef CONFIG_SIGNALBENCH_FPGA_UART0_BAUD
-#define CONFIG_SIGNALBENCH_FPGA_UART0_BAUD 115200
+#define CONFIG_SIGNALBENCH_FPGA_UART0_BAUD 9600
 #endif
 #ifndef CONFIG_SIGNALBENCH_FPGA_UART1_BAUD
-#define CONFIG_SIGNALBENCH_FPGA_UART1_BAUD 115200
+#define CONFIG_SIGNALBENCH_FPGA_UART1_BAUD 9600
 #endif
 #ifndef CONFIG_SIGNALBENCH_FPGA_UART2_BAUD
-#define CONFIG_SIGNALBENCH_FPGA_UART2_BAUD 115200
+#define CONFIG_SIGNALBENCH_FPGA_UART2_BAUD 9600
 #endif
 
 // Worst case per read: fresh payload (READ - 24 bytes) plus up to 19 bytes of
