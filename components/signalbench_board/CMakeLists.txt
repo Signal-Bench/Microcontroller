@@ -6,6 +6,7 @@ idf_component_register(
         "src/sbb_exp.c"
         "src/sbb_gauge.c"
         "src/sbb_dm.c"
+        "src/sbb_policy.c"
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS "src"
     REQUIRES esp_driver_i2c

@@ -128,6 +128,9 @@ SBB t=<s> VBAT=NAmV I=NAmA SOC=NA% RM=NAmAh FCC=NAmAh TDIE=NAC CHG=<0|1> USB=<0|
 SBB EVT BOOT gauge_cfg=<WRITTEN|KEPT|FAILED> devtype=0x<HHHH> chem=0x<HHHH> dm=0x<HH> dcap=<mAh>
 SBB EVT BTN press | POWEROFF | CHGDISP | WAKE | HOLD_OFF | CHG_START | CHG_DONE | CHG_FAULT | USB_IN | USB_OUT
 SBB EVT I2C_ERR dev=<GAUGE|EXP> err=<esp_err name>
+SBB EVT SOCF_SHUTDOWN vbat=<mV> soc=<%>      (battery only: Flags[SOCF] on 2 consecutive valid reads;
+                                             final Battery frame state 2, <= 1 s flush, kill_power())
+SBB EVT SOCF_USB vbat=<mV> soc=<%> - USB present, not powering off   (once per SOCF episode)
 ```
 
 * Hex digits are upper-case.

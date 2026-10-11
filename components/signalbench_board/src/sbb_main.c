@@ -38,6 +38,11 @@
 #include "sdkconfig.h"
 
 #include "sbb_internal.h"
+#include "sbb_policy.h"
+
+/* sbb_policy.c carries its own copy of these bits (it must build without ESP-IDF). */
+_Static_assert(SBB_GAUGE_FLAG_SOCF == (1U << 1), "SOCF bit must match sbb_policy.c");
+_Static_assert(SBB_GAUGE_FLAG_SOC1 == (1U << 2), "SOC1 bit must match sbb_policy.c");
 
 static const char *TAG = "SBB";
 
@@ -79,6 +84,16 @@ static const char *TAG = "SBB";
 #define SBB_GAUGE_CFG_RETRY_MS   60000U  /* retry a failed config of a present 0x0421 gauge */
 #define SBB_STACK_LOG_MS         60000U
 #define SBB_LINE_MAX             192U
+/* SOCF shutdown (CONTRACT.md section 2): final frame + BLE flush must finish within 1 s. */
+#define SBB_SOCF_FLUSH_BUDGET_MS 1000U
+#define SBB_SOCF_FLUSH_POLL_MS   20U
+/* After the transport reports its host queue empty, the last packets can still sit in the
+ * BLE controller until the next connection event(s): connection interval <= 40 ms is
+ * requested by main.c, so allow ~3 intervals. [HARDWARE-VERIFY] */
+#define SBB_SOCF_CTRL_GRACE_MS   120U
+/* A periodic report the transport refused is retried each 50 ms tick for at most this long,
+ * then dropped (a report older than this is stale). */
+#define SBB_BATT_RETRY_MS        1000U
 
 /* ---------------- state ---------------- */
 static bool s_inited;
@@ -110,6 +125,14 @@ static uint32_t s_pb_start_ms;
 static bool s_pb_hold_done;
 static uint32_t s_usb_since;    /* when USB was last seen arriving */
 static bool s_full_inhibit;     /* gauge not believed for charge-full until USB out */
+static sbb_socf_state_t s_socf; /* SOCF decision state (sbb_policy.c) */
+static uint32_t s_t_batt;       /* last periodic battery report */
+static bool s_batt_pending;     /* periodic report refused by the transport, retrying */
+static uint32_t s_batt_pending_since;
+
+/* Report sink: written by sbb_set_report_sink() (any task), read by sbb_task; copied under
+ * s_snap_mux so the three pointers are always a consistent set. */
+static sbb_report_sink_t s_sink;
 
 /* ---------------- helpers ---------------- */
 uint32_t sbb_now_ms(void)
@@ -587,6 +610,120 @@ static void print_status(void)
     printf("%s\n", line);
 }
 
+/* ---------------- battery report (BLE Battery SB frame) ---------------- */
+static sbb_report_sink_t sink_get(void)
+{
+    sbb_report_sink_t sink;
+    taskENTER_CRITICAL(&s_snap_mux);
+    sink = s_sink;
+    taskEXIT_CRITICAL(&s_snap_mux);
+    return sink;
+}
+
+static void build_report(bool shutting_down, sbb_battery_report_t *r)
+{
+    const sbb_battery_inputs_t in = {
+        .uptime_ms = sbb_now_ms(),
+        .gauge_valid = s_work.gauge_valid,
+        .voltage_mv = s_work.voltage_mv,
+        .current_ma = s_work.current_ma,
+        .soc_pct = s_work.soc_pct,
+        .remaining_mah = s_work.remaining_mah,
+        .full_charge_mah = s_work.full_charge_mah,
+        .flags = s_work.flags,
+        .usb_present = usb_known_present(),
+        .shutting_down = shutting_down,
+    };
+    sbb_battery_report_build(&in, r);
+}
+
+/* Periodic report. Non-blocking: one send attempt per service tick. */
+static void battery_report_service(uint32_t now)
+{
+    const sbb_report_sink_t sink = sink_get();
+    sbb_battery_report_t r;
+
+    if ((now - s_t_batt) >= (uint32_t)CONFIG_SBB_BATT_REPORT_PERIOD_MS) {
+        s_t_batt = now;
+        s_batt_pending = true;
+        s_batt_pending_since = now;
+    }
+    if (!s_batt_pending) {
+        return;
+    }
+    if ((sink.send == NULL) || ((now - s_batt_pending_since) >= SBB_BATT_RETRY_MS)) {
+        s_batt_pending = false;   /* no transport / stale: wait for the next period */
+        return;
+    }
+    build_report(false, &r);
+    if (sink.send(&r)) {
+        s_batt_pending = false;
+    }
+}
+
+/* [SAFETY-CRITICAL] SOCF on battery: CONTRACT.md section 2. Console EVT, final Battery
+ * frame (state 2), wait <= 1 s for the transport to flush, then kill_power(). kill_power()
+ * re-checks USB for 1 s and looks-off instead of killing if USB appears. */
+static void socf_shutdown(void)
+{
+    const sbb_report_sink_t sink = sink_get();
+    const uint32_t t0 = sbb_now_ms();
+    sbb_battery_report_t r;
+    bool sent = false;
+    bool flushed = false;
+
+    sbb_evt("SOCF_SHUTDOWN vbat=%u soc=%u", (unsigned)s_work.voltage_mv, (unsigned)s_work.soc_pct);
+    console_flush();
+
+    if (sink.prepare_shutdown != NULL) {
+        sink.prepare_shutdown();
+    }
+    build_report(true, &r);
+    while ((sink.send != NULL) && ((sbb_now_ms() - t0) < SBB_SOCF_FLUSH_BUDGET_MS)) {
+        if (sink.send(&r)) {
+            sent = true;
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(SBB_SOCF_FLUSH_POLL_MS));
+    }
+    if (sent) {
+        while ((sbb_now_ms() - t0) < SBB_SOCF_FLUSH_BUDGET_MS) {
+            if ((sink.flushed == NULL) || sink.flushed()) {
+                flushed = true;
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(SBB_SOCF_FLUSH_POLL_MS));
+        }
+        if (flushed) {
+            const uint32_t el = sbb_now_ms() - t0;
+            const uint32_t left = (el < SBB_SOCF_FLUSH_BUDGET_MS) ? (SBB_SOCF_FLUSH_BUDGET_MS - el) : 0U;
+            const uint32_t grace = (left < SBB_SOCF_CTRL_GRACE_MS) ? left : SBB_SOCF_CTRL_GRACE_MS;
+            if (grace > 0U) {
+                vTaskDelay(pdMS_TO_TICKS(grace));
+            }
+        }
+    }
+    ESP_LOGI(TAG, "SOCF final frame sent=%d flushed=%d after %u ms", sent ? 1 : 0, flushed ? 1 : 0,
+             (unsigned)(sbb_now_ms() - t0));
+    kill_power();
+}
+
+static void socf_step(bool read_valid)
+{
+    switch (sbb_socf_update(&s_socf, read_valid, s_work.flags, usb_known_present())) {
+    case SBB_SOCF_SHUTDOWN:
+        socf_shutdown();
+        break;
+    case SBB_SOCF_LOG_USB:
+        sbb_evt("SOCF_USB vbat=%u soc=%u - USB present, not powering off",
+                (unsigned)s_work.voltage_mv, (unsigned)s_work.soc_pct);
+        break;
+    case SBB_SOCF_NONE:  /* fall through */
+    default:
+        break;
+    }
+}
+
 /* ---------------- service loop ---------------- */
 static void service(void)
 {
@@ -616,6 +753,7 @@ static void service(void)
         s_t_status = now;
         print_status();
     }
+    battery_report_service(now);
     publish();
 }
 
@@ -681,7 +819,8 @@ static void sbb_task(void *arg)
     bool cfg_retry_armed = false;
     (void)arg;
 
-    s_t_exp_poll = s_t_exp_verify = s_t_status = s_t_stack = sbb_now_ms();
+    s_t_exp_poll = s_t_exp_verify = s_t_status = s_t_stack = s_t_batt = sbb_now_ms();
+    sbb_socf_init(&s_socf);
 
     for (;;) {
         const uint32_t now = sbb_now_ms();
@@ -731,9 +870,11 @@ static void sbb_task(void *arg)
                 s_work.gauge_valid = false;
                 gstate = G_DETECT;
                 first_boot = true;
+                socf_step(false);
             } else if (err == ESP_OK) {
                 report_i2c_ok(SBB_DEV_GAUGE);
                 gauge_store(&d);
+                socf_step(true);
             } else {
                 /* Cell removed / gauge brown-out: NA on the console, re-detect later
                  * (a re-powered gauge reports ITPOR=1 and gets reconfigured). */
@@ -741,6 +882,7 @@ static void sbb_task(void *arg)
                 s_work.gauge_valid = false;
                 gstate = G_DETECT;
                 t_detect = sbb_now_ms();
+                socf_step(false);
             }
         }
 
@@ -875,6 +1017,17 @@ esp_err_t sbb_init(void)
     }
     ESP_LOGI(TAG, "board support started (first_err=%s)", esp_err_to_name(first_err));
     return first_err;
+}
+
+void sbb_set_report_sink(const sbb_report_sink_t *sink)
+{
+    sbb_report_sink_t copy = {0};
+    if (sink != NULL) {
+        copy = *sink;
+    }
+    taskENTER_CRITICAL(&s_snap_mux);
+    s_sink = copy;
+    taskEXIT_CRITICAL(&s_snap_mux);
 }
 
 esp_err_t sbb_get_snapshot(sbb_snapshot_t *out)

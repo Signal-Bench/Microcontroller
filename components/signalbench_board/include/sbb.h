@@ -20,6 +20,7 @@
 #include "esp_err.h"
 #include "freertos/FreeRTOS.h"
 #include "driver/i2c_master.h"
+#include "sbb_report.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -106,6 +107,15 @@ i2c_master_bus_handle_t sbb_i2c_bus(void);
  */
 esp_err_t sbb_i2c_lock(TickType_t timeout_ticks);
 void sbb_i2c_unlock(void);
+
+/**
+ * Register the transport for battery reports (BLE Battery SB frame). Copied; may be called
+ * at any time, NULL clears it. Without a sink the SOCF policy still runs (EVT line, then
+ * kill_power() without a final frame).
+ *   - every CONFIG_SBB_BATT_REPORT_PERIOD_MS: sink->send() with the latest snapshot
+ *   - SOCF shutdown: prepare_shutdown(), send() state 2, wait <= 1 s for flushed(), kill.
+ */
+void sbb_set_report_sink(const sbb_report_sink_t *sink);
 
 #ifdef __cplusplus
 }

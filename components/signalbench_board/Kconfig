@@ -97,6 +97,14 @@ menu "SignalBench board (Charles)"
             OTP default is 0 mA; TI Typical is 5 mA (SLUUAS7B Table 6-5 p.34).
             Not in the original subclass list - disable to leave it at 0.
 
+    config SBB_BATT_REPORT_PERIOD_MS
+        int "Battery report period to the application transport (ms)"
+        range 1000 60000
+        default 5000
+        help
+            Period of the battery report handed to the sink registered with
+            sbb_set_report_sink() (BLE Battery SB frame, CONTRACT.md: every 5 s).
+
     config SBB_TASK_STACK_SIZE
         int "sbb_task stack size (bytes)"
         range 3072 16384
