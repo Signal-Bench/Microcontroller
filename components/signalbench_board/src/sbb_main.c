@@ -43,6 +43,9 @@
 /* sbb_policy.c carries its own copy of these bits (it must build without ESP-IDF). */
 _Static_assert(SBB_GAUGE_FLAG_SOCF == (1U << 1), "SOCF bit must match sbb_policy.c");
 _Static_assert(SBB_GAUGE_FLAG_SOC1 == (1U << 2), "SOC1 bit must match sbb_policy.c");
+_Static_assert(SBB_GAUGE_FLAG_BAT_DET == (1U << 3), "BAT_DET bit must match sbb_policy.c");
+_Static_assert(SBB_GAUGE_FLAG_CFGUPMODE == (1U << 4), "CFGUPMODE bit must match sbb_policy.c");
+_Static_assert(SBB_GAUGE_FLAG_ITPOR == (1U << 5), "ITPOR bit must match sbb_policy.c");
 
 static const char *TAG = "SBB";
 
@@ -126,6 +129,7 @@ static bool s_pb_hold_done;
 static uint32_t s_usb_since;    /* when USB was last seen arriving */
 static bool s_full_inhibit;     /* gauge not believed for charge-full until USB out */
 static sbb_socf_state_t s_socf; /* SOCF decision state (sbb_policy.c) */
+static uint32_t s_gauge_boot_ms;  /* when sbb_gauge_boot() last returned (settle gate) */
 static uint32_t s_t_batt;       /* last periodic battery report */
 static bool s_batt_pending;     /* periodic report refused by the transport, retrying */
 static uint32_t s_batt_pending_since;
@@ -706,10 +710,32 @@ static void socf_shutdown(void)
     ESP_LOGI(TAG, "SOCF final frame sent=%d flushed=%d after %u ms", sent ? 1 : 0, flushed ? 1 : 0,
              (unsigned)(sbb_now_ms() - t0));
     kill_power();
+
+    /* Still running: USB appeared during kill_power()'s confirm window (CHGDISP), or the
+     * rail is held from elsewhere. Undo prepare_shutdown() and report the true state so the
+     * visualizer does not keep state 2 as the last word (review F1). */
+    sbb_evt("SOCF_SHUTDOWN_ABORTED usb=%d", usb_known_present() ? 1 : 0);
+    if (sink.resume != NULL) {
+        sink.resume();
+    }
+    build_report(false, &r);
+    if ((sink.send == NULL) || !sink.send(&r)) {
+        s_batt_pending = true;            /* retried by battery_report_service() */
+        s_batt_pending_since = sbb_now_ms();
+    }
 }
 
-static void socf_step(bool read_valid)
+static void socf_step(bool io_ok)
 {
+    const sbb_gauge_sample_t sample = {
+        .io_ok = io_ok,
+        .flags = s_work.flags,
+        .voltage_mv = s_work.voltage_mv,
+        .soc_pct = s_work.soc_pct,
+        .ms_since_gauge_boot = sbb_now_ms() - s_gauge_boot_ms,
+    };
+    const bool read_valid = sbb_gauge_read_plausible(&sample);
+
     switch (sbb_socf_update(&s_socf, read_valid, s_work.flags, usb_known_present())) {
     case SBB_SOCF_SHUTDOWN:
         socf_shutdown();
@@ -829,6 +855,7 @@ static void sbb_task(void *arg)
             sbb_gauge_boot_t b;
             sbb_gauge_boot(&b);       /* seconds; services LEDs/button meanwhile */
             t_detect = sbb_now_ms();
+            s_gauge_boot_ms = t_detect;   /* SOCF settle gate restarts (SOFT_RESET/INITCOMP) */
             if (sbb_gauge_present()) {
                 report_i2c_ok(SBB_DEV_GAUGE);
                 s_work.gauge_cfg = b.cfg;

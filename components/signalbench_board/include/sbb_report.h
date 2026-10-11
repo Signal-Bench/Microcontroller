@@ -45,11 +45,15 @@ typedef struct {
  *                     wait (<= 1 s) for the final SOCF frame before power-off.
  *   prepare_shutdown: optional; called once before the final SOCF frame so the application
  *                     can stop competing traffic (e.g. pause the CAN stream).
+ *   resume:           optional; called if the power-off did not happen (USB appeared, rail
+ *                     held from elsewhere) to undo prepare_shutdown(). A Battery report with
+ *                     the true state follows, so state 2 is not the last word.
  */
 typedef struct {
     bool (*send)(const sbb_battery_report_t *report);
     bool (*flushed)(void);
     void (*prepare_shutdown)(void);
+    void (*resume)(void);
 } sbb_report_sink_t;
 
 #ifdef __cplusplus

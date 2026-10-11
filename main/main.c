@@ -249,6 +249,12 @@ static void sb_ble_prepare_shutdown(void)
     sb_stream_manager_set_enable(false);
 }
 
+// The power-off did not happen (USB appeared / rail held): restart the stream.
+static void sb_ble_resume_after_shutdown(void)
+{
+    sb_stream_manager_set_enable(true);
+}
+
 static void start_advertising_if_ready(void)
 {
     esp_err_t err;
@@ -369,6 +375,7 @@ static void app_main_original_backup(void)
         .send = sb_ble_send_battery,
         .flushed = sb_ble_tx_flushed,
         .prepare_shutdown = sb_ble_prepare_shutdown,
+        .resume = sb_ble_resume_after_shutdown,
     };
     sbb_set_report_sink(&battery_sink);
 }

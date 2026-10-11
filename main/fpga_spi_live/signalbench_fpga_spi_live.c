@@ -682,7 +682,10 @@ static void rec_overflow_reported(uint16_t ovf)
     s_rec.drop_samples = (samples >= s_rec.drop_samples) ? 0u : (s_rec.drop_samples - samples);
 }
 
-static void rec_ingest(const sb_fpga_link_frame_t *frame, bool resynced)
+// resynced: the stream position jumped (first sync or FPGA restart / ACK_REJECTED).
+// lost: it jumped while we were already synced, so records the FPGA never got an ack for
+// are gone - flag it as a link drop (review F5).
+static void rec_ingest(const sb_fpga_link_frame_t *frame, bool resynced, bool lost)
 {
     sb_link_rec_out_t out = {
         .can = s_rec.can_q, .can_cap = SB_CAN_QUEUE_CAP,
@@ -694,6 +697,9 @@ static void rec_ingest(const sb_fpga_link_frame_t *frame, bool resynced)
         // partial record no longer continues, and the drop counter restarts.
         sb_link_rec_parser_reset(&s_rec.parser);
         s_rec.last_dropped = frame->dropped;
+        if (lost) {
+            s_rec.link_dropped = true;
+        }
     } else {
         const uint32_t delta = frame->dropped - s_rec.last_dropped;   // mod 2^32
         s_rec.last_dropped = frame->dropped;
@@ -855,7 +861,8 @@ static void fpga_spi_rec_task(void *arg)
             if (sb_fpga_link_process(&s_link, s_rx_buf, SB_FPGA_SPI_READ_LEN, &frame) == SB_FPGA_LINK_OK) {
                 read_again = frame.full;
                 if (!raw_console_dump_enabled()) {
-                    rec_ingest(&frame, !was_synced || (s_link.stats.resyncs != resyncs_before));
+                    const bool jumped = s_link.stats.resyncs != resyncs_before;
+                    rec_ingest(&frame, !was_synced || jumped, was_synced && jumped);
                 }
             }
         }

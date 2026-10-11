@@ -89,7 +89,9 @@ Example:
 
 ### `0x03` Overflow
 
-Present when the firmware reports dropped source bytes.
+Present when the firmware reports dropped data. For CAN/UART sniffer frames (section 11)
+the value is a count of dropped link **records**; the legacy synthetic generators counted
+source bytes.
 
 | Value Byte | Meaning |
 | --- | --- |
@@ -466,7 +468,7 @@ Recommended behavior on unknown data:
 | Type | Name | Length | Value Meaning |
 | --- | --- | --- | --- |
 | `0x01` | Transport Type | 1 | Bus enum |
-| `0x03` | Overflow | 2 | Dropped byte count, LE |
+| `0x03` | Overflow | 2 | Dropped records, LE (section 11) |
 | `0x10` | I2C Start | 0 | No value |
 | `0x11` | I2C Addr | 1 | I2C address byte |
 | `0x12` | I2C Data | Var | Raw I2C bytes |
@@ -480,8 +482,14 @@ Recommended behavior on unknown data:
 | `0x40` | CAN ID | 4 | CAN ID, LE |
 | `0x41` | CAN DLC | 1 | CAN DLC |
 | `0x42` | CAN Data | Var | CAN payload bytes |
+| `0x43` | CAN Status | 2 | FPGA flags, drop bits (section 11) |
+| `0x44` | CAN Timestamp | 4 | Bit times, LE |
 | `0x50` | UART Baud | 4 | Baud, LE |
-| `0x51` | UART Data | Var | ASCII UART payload |
+| `0x51` | UART Data | Var | UART bytes (binary in sniffer runs) |
+| `0x52` | UART Channel | 1 | 0 RS-232 RX, 1 RS-232 TX, 2 RS-485 |
+| `0x53` | UART Status | 1 | Framing / break / dropped bits |
+| `0x54` | UART Timestamp | 4 | us of the run's first byte, LE |
+| `0xB0` | Battery Status | 16 | Transport 0x10, section 11 |
 
 ## 11. Sniffer records over BLE (can-battery-test build)
 

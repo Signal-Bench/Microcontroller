@@ -61,15 +61,126 @@ static void test_usb_present_never_kills(void)
     for (int i = 0; i < 5; i++) {
         CHECK(sbb_socf_update(&st, true, SOCF, true) == SBB_SOCF_NONE);
     }
-    /* USB unplugged while SOCF still set: shut down on the next valid read */
+    /* USB unplugged while SOCF still set: 2 fresh battery reads, then shut down */
+    CHECK(sbb_socf_update(&st, true, SOCF, false) == SBB_SOCF_NONE);
     CHECK(sbb_socf_update(&st, true, SOCF, false) == SBB_SOCF_SHUTDOWN);
-    /* USB back after the attempt (kill_power looked off): no kill, log once more is fine */
+    /* USB back after the attempt (kill_power looked off): no kill */
     CHECK(sbb_socf_update(&st, true, SOCF, true) == SBB_SOCF_NONE);
 
-    /* first SOCF read on USB, second on battery = 2 consecutive valid reads -> shut down */
+    /* a SOCF read on USB does not count towards the battery pair */
     sbb_socf_init(&st);
     CHECK(sbb_socf_update(&st, true, SOCF, true) == SBB_SOCF_NONE);
+    CHECK(sbb_socf_update(&st, true, SOCF, false) == SBB_SOCF_NONE);
     CHECK(sbb_socf_update(&st, true, SOCF, false) == SBB_SOCF_SHUTDOWN);
+}
+
+/* Review F3 repro (scratchpad/review/socf_rearm.c): SHUTDOWN issued, kill_power() returned
+ * because USB was plugged; USB in for a while (SOCF still set), then unplugged: the board
+ * runs down on battery again and must shut down again. */
+static void test_rearm_after_usb_visit(void)
+{
+    sbb_socf_state_t st;
+    int shutdowns = 0;
+    sbb_socf_init(&st);
+    CHECK(sbb_socf_update(&st, true, SOCF, false) == SBB_SOCF_NONE);
+    CHECK(sbb_socf_update(&st, true, SOCF, false) == SBB_SOCF_SHUTDOWN);
+    for (int i = 0; i < 3; i++) {
+        CHECK(sbb_socf_update(&st, true, SOCF, true) != SBB_SOCF_SHUTDOWN);
+    }
+    for (int i = 0; i < 1000; i++) {
+        if (sbb_socf_update(&st, true, SOCF, false) == SBB_SOCF_SHUTDOWN) {
+            shutdowns++;
+            CHECK(i == 1);                                /* on the 2nd battery read */
+        }
+    }
+    CHECK(shutdowns == 1);                                /* and only once (no retry storm) */
+}
+
+/* Review F2: plausibility gate in front of the decision. */
+#define BAT_DET   0x0008U
+#define CFGUPMODE 0x0010U
+#define ITPOR     0x0020U
+static sbb_gauge_sample_t good_sample(uint16_t flags)
+{
+    sbb_gauge_sample_t g = { .io_ok = true, .flags = (uint16_t)(flags | BAT_DET), .voltage_mv = 3350U,
+                             .soc_pct = 2U, .ms_since_gauge_boot = 60000U };
+    return g;
+}
+
+static sbb_socf_action_t step(sbb_socf_state_t *st, const sbb_gauge_sample_t *g, bool usb)
+{
+    return sbb_socf_update(st, sbb_gauge_read_plausible(g), g->flags, usb);
+}
+
+static void test_plausibility_gate(void)
+{
+    sbb_gauge_sample_t g = good_sample(SOCF | SOC1 | DSG);
+    sbb_socf_state_t st;
+
+    CHECK(sbb_gauge_read_plausible(&g));
+    CHECK(!sbb_gauge_read_plausible(NULL));
+
+    /* garbage all-ones read, twice: never valid, never shuts down */
+    sbb_gauge_sample_t ff = { .io_ok = true, .flags = 0xFFFFU, .voltage_mv = 0xFFFFU,
+                              .soc_pct = 0xFFFFU, .ms_since_gauge_boot = 60000U };
+    CHECK(!sbb_gauge_read_plausible(&ff));
+    ff.voltage_mv = 3300U;
+    ff.soc_pct = 1U;                                      /* even with sane V/SOC: CFGUPMODE/ITPOR set */
+    CHECK(!sbb_gauge_read_plausible(&ff));
+    sbb_socf_init(&st);
+    CHECK(step(&st, &ff, false) == SBB_SOCF_NONE);
+    CHECK(step(&st, &ff, false) == SBB_SOCF_NONE);
+
+    /* SOCF during the 10 s init window after gauge boot / SOFT_RESET: ignored */
+    sbb_socf_init(&st);
+    g = good_sample(SOCF);
+    g.ms_since_gauge_boot = 2000U;
+    CHECK(step(&st, &g, false) == SBB_SOCF_NONE);
+    g.ms_since_gauge_boot = 9999U;
+    CHECK(step(&st, &g, false) == SBB_SOCF_NONE);
+    g.ms_since_gauge_boot = 10000U;                        /* settled: counting starts here */
+    CHECK(step(&st, &g, false) == SBB_SOCF_NONE);
+    g.ms_since_gauge_boot = 12000U;
+    CHECK(step(&st, &g, false) == SBB_SOCF_SHUTDOWN);
+
+    /* BAT_DET clear: not valid */
+    sbb_socf_init(&st);
+    g = good_sample(SOCF);
+    g.flags = (uint16_t)(g.flags & ~BAT_DET);
+    CHECK(!sbb_gauge_read_plausible(&g));
+    CHECK(step(&st, &g, false) == SBB_SOCF_NONE);
+    CHECK(step(&st, &g, false) == SBB_SOCF_NONE);
+
+    /* CFGUPMODE / ITPOR / I2C error / VBAT out of range / SOC > 100 */
+    g = good_sample(SOCF | CFGUPMODE);
+    CHECK(!sbb_gauge_read_plausible(&g));
+    g = good_sample(SOCF | ITPOR);
+    CHECK(!sbb_gauge_read_plausible(&g));
+    g = good_sample(SOCF);
+    g.io_ok = false;
+    CHECK(!sbb_gauge_read_plausible(&g));
+    g = good_sample(SOCF);
+    g.voltage_mv = 2499U;
+    CHECK(!sbb_gauge_read_plausible(&g));
+    g.voltage_mv = 2500U;
+    CHECK(sbb_gauge_read_plausible(&g));
+    g.voltage_mv = 4501U;
+    CHECK(!sbb_gauge_read_plausible(&g));
+    g.voltage_mv = 4500U;
+    CHECK(sbb_gauge_read_plausible(&g));
+    g.soc_pct = 101U;
+    CHECK(!sbb_gauge_read_plausible(&g));
+    g.soc_pct = 100U;
+    CHECK(sbb_gauge_read_plausible(&g));
+
+    /* a garbage read between two good SOCF reads breaks the pair */
+    sbb_socf_init(&st);
+    g = good_sample(SOCF);
+    ff.voltage_mv = 0xFFFFU;
+    CHECK(step(&st, &g, false) == SBB_SOCF_NONE);
+    CHECK(step(&st, &ff, false) == SBB_SOCF_NONE);
+    CHECK(step(&st, &g, false) == SBB_SOCF_NONE);
+    CHECK(step(&st, &g, false) == SBB_SOCF_SHUTDOWN);
 }
 
 static void test_report_build(void)
@@ -128,12 +239,15 @@ int main(void)
     test_two_consecutive_on_battery();
     test_single_or_interrupted_reads();
     test_usb_present_never_kills();
+    test_rearm_after_usb_visit();
+    test_plausibility_gate();
     test_report_build();
     if (fails != 0) {
         printf("%d FAILURE(S)\n", fails);
         return 1;
     }
-    printf("PASS: SOCF decision (2 consecutive valid reads, battery only, once per episode, USB log-only) "
+    printf("PASS: SOCF decision (2 consecutive valid battery reads, re-armed after USB, USB log-only), "
+           "plausibility gate (0xFFFF, init window, BAT_DET, CFGUPMODE/ITPOR, VBAT/SOC range) "
            "and battery report build\n");
     return 0;
 }

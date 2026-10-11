@@ -10,6 +10,19 @@
  * ESP-IDF headers; a build-time check in sbb_main.c keeps them equal). */
 #define POLICY_FLAG_SOC1 (1U << 2)
 #define POLICY_FLAG_SOCF (1U << 1)
+#define POLICY_FLAG_BAT_DET   (1U << 3)
+#define POLICY_FLAG_CFGUPMODE (1U << 4)
+#define POLICY_FLAG_ITPOR     (1U << 5)
+
+bool sbb_gauge_read_plausible(const sbb_gauge_sample_t *s)
+{
+    return (s != NULL) && s->io_ok &&
+           ((s->flags & POLICY_FLAG_BAT_DET) != 0U) &&
+           ((s->flags & (POLICY_FLAG_CFGUPMODE | POLICY_FLAG_ITPOR)) == 0U) &&
+           (s->ms_since_gauge_boot >= SBB_GAUGE_SETTLE_MS) &&
+           (s->voltage_mv >= SBB_GAUGE_VBAT_MIN_MV) && (s->voltage_mv <= SBB_GAUGE_VBAT_MAX_MV) &&
+           (s->soc_pct <= SBB_GAUGE_SOC_MAX_PCT);
+}
 
 void sbb_socf_init(sbb_socf_state_t *st)
 {
@@ -31,26 +44,32 @@ sbb_socf_action_t sbb_socf_update(sbb_socf_state_t *st, bool read_valid, uint16_
         /* Not a valid read: breaks the consecutive run. The episode (and its once-only
          * latches) only ends on a valid read that shows SOCF clear. */
         st->count = 0U;
+        st->usb_count = 0U;
     } else if ((flags & POLICY_FLAG_SOCF) == 0U) {
         st->count = 0U;
+        st->usb_count = 0U;
         st->usb_logged = false;
         st->shutdown_issued = false;
+    } else if (usb_present) {
+        /* On USB: never kill. Battery reads must start counting again after it, and a
+         * shutdown already issued is re-armed for the next stretch on battery. */
+        st->count = 0U;
+        st->shutdown_issued = false;
+        if (st->usb_count < SBB_SOCF_CONSECUTIVE_READS) {
+            st->usb_count++;
+        }
+        if ((st->usb_count >= SBB_SOCF_CONSECUTIVE_READS) && !st->usb_logged) {
+            st->usb_logged = true;
+            action = SBB_SOCF_LOG_USB;
+        }
     } else {
+        st->usb_count = 0U;
         if (st->count < SBB_SOCF_CONSECUTIVE_READS) {
             st->count++;
         }
-        if (st->count >= SBB_SOCF_CONSECUTIVE_READS) {
-            if (usb_present) {
-                if (!st->usb_logged) {
-                    st->usb_logged = true;
-                    action = SBB_SOCF_LOG_USB;
-                }
-            } else if (!st->shutdown_issued) {
-                st->shutdown_issued = true;
-                action = SBB_SOCF_SHUTDOWN;
-            } else {
-                /* already issued this episode */
-            }
+        if ((st->count >= SBB_SOCF_CONSECUTIVE_READS) && !st->shutdown_issued) {
+            st->shutdown_issued = true;
+            action = SBB_SOCF_SHUTDOWN;
         }
     }
     return action;
