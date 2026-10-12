@@ -24,6 +24,7 @@
 #include "signalbench_fpga_spi_frame.h"
 #include "signalbench_fpga_link.h"
 #include "signalbench_link_records.h"
+#include "signalbench_battery_frame.h"
 
 #ifndef CONFIG_SIGNALBENCH_FPGA_SPI_CLOCK_HZ
 #define CONFIG_SIGNALBENCH_FPGA_SPI_CLOCK_HZ 2000000
@@ -134,6 +135,14 @@ static bool s_usb_pad_reclaim_warning_logged;
 static sb_fpga_link_t s_link;
 static uint8_t *s_tx_buf;   // DMA-capable, SB_FPGA_SPI_READ_LEN bytes
 static uint8_t *s_rx_buf;
+
+// Link-health snapshot for TLV 0xB2 (CONTRACT.md 7.2). Written only by the SPI
+// task (publish_link_stats), read by sbb_task via sb_fpga_spi_live_get_link_stats();
+// both sides copy the whole struct inside s_pub_lock, so a reader never sees a
+// half-updated set. The counters it is built from stay owned by the SPI task.
+static portMUX_TYPE s_pub_lock = portMUX_INITIALIZER_UNLOCKED;
+static sb_link_stats_t s_pub;
+static bool s_pub_valid;
 
 static bool raw_console_dump_enabled(void)
 {
@@ -485,6 +494,46 @@ static bool alloc_dma_buffers(void)
     return s_tx_buf != NULL && s_rx_buf != NULL;
 }
 
+// ESP-side record losses (records decoded but never offered to BLE); 0 in raw mode.
+static uint32_t esp_side_record_drops(void);
+// Link errors not covered by sb_fpga_link_stats_t (record parser); 0 in raw mode.
+static uint32_t record_layer_errors(void);
+// Cumulative FPGA buffer-full record drops; the raw path has no record count.
+static uint32_t fpga_records_dropped_total(void);
+
+static void publish_link_stats(void)
+{
+    const sb_fpga_link_stats_t *ls = &s_link.stats;
+    sb_link_stats_t snap;
+
+    snap.spi_transactions = s_stats.transactions;
+    snap.link_frames_ok = ls->frames_ok;
+    snap.link_errors = ls->bad_sync + ls->bad_len + ls->bad_crc + ls->ctrl_bad + ls->resyncs +
+                       s_stats.spi_errors + record_layer_errors();
+    snap.fpga_records_dropped = fpga_records_dropped_total();
+    snap.ble_frames_sent = SB_LINK_STATS_NA;           // filled in by the BLE layer (main.c)
+    snap.ble_failures_or_drops = esp_side_record_drops();
+
+    taskENTER_CRITICAL(&s_pub_lock);
+    s_pub = snap;
+    s_pub_valid = true;
+    taskEXIT_CRITICAL(&s_pub_lock);
+}
+
+bool sb_fpga_spi_live_get_link_stats(sb_link_stats_t *out)
+{
+    bool valid;
+
+    if (out == NULL) {
+        return false;
+    }
+    taskENTER_CRITICAL(&s_pub_lock);
+    *out = s_pub;
+    valid = s_pub_valid;
+    taskEXIT_CRITICAL(&s_pub_lock);
+    return valid;
+}
+
 // One framed read per iteration:
 //   1. Build the control block, acknowledging everything received so far.
 //   2. Clock SB_FPGA_SPI_READ_LEN bytes (DMA).
@@ -503,6 +552,8 @@ static void fpga_spi_live_task(void *arg)
     (void)arg;
 
     while (1) {
+        // Every iteration, including the error / disabled paths below.
+        publish_link_stats();
         if (!s_task_live) {
             s_task_handle = NULL;
             vTaskDelete(NULL);
@@ -583,15 +634,19 @@ static void fpga_spi_live_task(void *arg)
         vTaskDelayUntil(&last_wake, period);
     }
 }
+
+static uint32_t esp_side_record_drops(void) { return 0u; }
+static uint32_t record_layer_errors(void) { return 0u; }
+static uint32_t fpga_records_dropped_total(void) { return SB_LINK_STATS_NA; }
 #endif // !CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS
 
 #if CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS
 // ---------------------------------------------------------------------------
-// Sniffer-record payload (CONTRACT.md sections 1, 2, 4, 5): the FPGA link
-// payload is CAN (20 B) and UART (8 B) records interleaved. Each read's
-// records are demultiplexed into two small queues and packed into CAN and UART
-// SB frames (separate frames, as many groups per BLE packet as the MTU
-// allows). Backpressure is unchanged from the raw path: the next SPI read -
+// Sniffer-record payload (CONTRACT.md sections 1, 2, 4, 5, 7): the FPGA link
+// payload is CAN (20 B), UART (8 B) and edge-counter (12 B) records
+// interleaved. Each read's records are demultiplexed into three small queues
+// and packed into CAN, UART and DIO SB frames (separate frames, as many groups
+// per BLE packet as the MTU allows). Backpressure is unchanged from the raw path: the next SPI read -
 // and with it the ack that lets the FPGA free these records - is only issued
 // once BLE has accepted every queued record. A refused send is retried with
 // the same sequence number on the next poll.
@@ -609,26 +664,37 @@ static void fpga_spi_live_task(void *arg)
 #ifndef CONFIG_SIGNALBENCH_FPGA_UART2_BAUD
 #define CONFIG_SIGNALBENCH_FPGA_UART2_BAUD 9600
 #endif
+#ifndef CONFIG_SIGNALBENCH_FPGA_UART3_BAUD
+#define CONFIG_SIGNALBENCH_FPGA_UART3_BAUD 115200
+#endif
 
 // Worst case per read: fresh payload (READ - 24 bytes) plus up to 19 bytes of
 // a partial record carried over, plus the parser's feed headroom.
 #define SB_CAN_QUEUE_CAP  (((size_t)CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES / SB_CAN_REC_LEN) + 2u)
 #define SB_UART_QUEUE_CAP (((size_t)CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES / SB_UART_REC_LEN) + 6u)
+#define SB_CTR_QUEUE_CAP  (((size_t)CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES / SB_CTR_REC_LEN) + 4u)
 _Static_assert(SB_STREAM_MAX_PAYLOAD >= SB_CAN_FRAME_MIN_LEN, "SB frame too small for one CAN record");
 _Static_assert(SB_STREAM_MAX_PAYLOAD >= SB_UART_FRAME_MIN_LEN, "SB frame too small for one UART run");
+_Static_assert(SB_CAN_FRAME_MIN_LEN >= SB_CTR_FRAME_MIN_LEN, "BLE readiness (MTU >= CAN min) must cover a DIO frame");
 
 typedef struct {
     sb_link_rec_parser_t parser;
     sb_can_record_t can_q[SB_CAN_QUEUE_CAP];
     sb_uart_record_t uart_q[SB_UART_QUEUE_CAP];
+    sb_ctr_record_t ctr_q[SB_CTR_QUEUE_CAP];
     size_t can_head, can_count;
     size_t uart_head, uart_count;
+    size_t ctr_head, ctr_count;
     uint32_t last_dropped;       // FPGA cumulative dropped samples at the last frame
     uint32_t drop_samples;       // FPGA drops not yet reported in an Overflow TLV
+    uint32_t fpga_dropped_total; // all FPGA record drops seen since boot (0xB2 field 4)
     bool link_dropped;           // drops since the previous CAN SB frame (status byte1 bit1)
+    bool dio_link_dropped;       // drops since the previous DIO SB frame (0x33 flags bit2)
     uint16_t uart_seq;           // Transport 0x04 sequence space (CAN uses s_frame_sequence)
+    uint16_t dio_seq;            // Transport 0x02 sequence space
     uint32_t can_sent;
     uint32_t uart_sent;
+    uint32_t ctr_sent;
     uint32_t no_client;          // records decoded while no BLE subscriber: discarded (as raw mode)
     uint32_t overrun;            // queue too small: must stay 0
     uint32_t mtu_too_small;      // a frame could not hold one record
@@ -638,11 +704,16 @@ typedef struct {
 static sb_rec_state_t s_rec;
 static const uint32_t s_uart_baud[SB_UART_CHANNELS] = {
     CONFIG_SIGNALBENCH_FPGA_UART0_BAUD, CONFIG_SIGNALBENCH_FPGA_UART1_BAUD, CONFIG_SIGNALBENCH_FPGA_UART2_BAUD,
+    CONFIG_SIGNALBENCH_FPGA_UART3_BAUD,
 };
+
+static uint32_t esp_side_record_drops(void) { return s_rec.no_client; }
+static uint32_t record_layer_errors(void) { return s_rec.parser.stats.resyncs + s_rec.overrun; }
+static uint32_t fpga_records_dropped_total(void) { return s_rec.fpga_dropped_total; }
 
 static size_t rec_queued(void)
 {
-    return s_rec.can_count + s_rec.uart_count;
+    return s_rec.can_count + s_rec.uart_count + s_rec.ctr_count;
 }
 
 static void rec_discard_queued(void)
@@ -650,6 +721,7 @@ static void rec_discard_queued(void)
     s_rec.no_client += (uint32_t)rec_queued();
     s_rec.can_count = 0;
     s_rec.uart_count = 0;
+    s_rec.ctr_count = 0;
 }
 
 static size_t rec_output_max_len(void)
@@ -687,6 +759,7 @@ static void rec_ingest(const sb_fpga_link_frame_t *frame, bool resynced, bool lo
     sb_link_rec_out_t out = {
         .can = s_rec.can_q, .can_cap = SB_CAN_QUEUE_CAP,
         .uart = s_rec.uart_q, .uart_cap = SB_UART_QUEUE_CAP,
+        .ctr = s_rec.ctr_q, .ctr_cap = SB_CTR_QUEUE_CAP,
     };
 
     if (resynced) {
@@ -696,17 +769,21 @@ static void rec_ingest(const sb_fpga_link_frame_t *frame, bool resynced, bool lo
         s_rec.last_dropped = frame->dropped;
         if (lost) {
             s_rec.link_dropped = true;
+            s_rec.dio_link_dropped = true;
         }
     } else {
         const uint32_t delta = frame->dropped - s_rec.last_dropped;   // mod 2^32
         s_rec.last_dropped = frame->dropped;
         if (delta != 0u) {
             s_rec.drop_samples += delta;
+            s_rec.fpga_dropped_total += delta;
             s_rec.link_dropped = true;
+            s_rec.dio_link_dropped = true;
         }
     }
     if ((frame->status & SB_FPGA_LINK_ST_DROPPED) != 0u) {
         s_rec.link_dropped = true;
+        s_rec.dio_link_dropped = true;
     }
 
     const size_t used = sb_link_rec_feed(&s_rec.parser, frame->payload, frame->payload_len, &out);
@@ -714,6 +791,8 @@ static void rec_ingest(const sb_fpga_link_frame_t *frame, bool resynced, bool lo
     s_rec.can_count = out.can_n;
     s_rec.uart_head = 0;
     s_rec.uart_count = out.uart_n;
+    s_rec.ctr_head = 0;
+    s_rec.ctr_count = out.ctr_n;
     if (used < frame->payload_len) {
         // Cannot happen with the queue capacities above; count it if it does.
         s_rec.overrun++;
@@ -725,27 +804,41 @@ static void rec_ingest(const sb_fpga_link_frame_t *frame, bool resynced, bool lo
     }
 }
 
+typedef enum { REC_KIND_CAN, REC_KIND_UART, REC_KIND_CTR } rec_kind_t;
+
 // Returns false if the output refused a frame (records stay queued).
+// Order: CAN, then UART, then counter (DIO) frames. The DIO frame carries no
+// Overflow TLV, so pending drops are reported by the next CAN/UART frame.
 static bool rec_send_queued(void)
 {
     while (rec_queued() > 0) {
         size_t packed = 0;
         size_t len;
         const uint16_t ovf = rec_overflow_value();
-        const bool is_can = s_rec.can_count > 0;
+        const rec_kind_t kind = (s_rec.can_count > 0) ? REC_KIND_CAN :
+                                ((s_rec.uart_count > 0) ? REC_KIND_UART : REC_KIND_CTR);
 
         if (!sb_frame_output_ready(&s_output)) {
             // Subscriber went away: discard, exactly like the raw path.
             rec_discard_queued();
             return true;
         }
-        if (is_can) {
+        switch (kind) {
+        case REC_KIND_CAN:
             len = sb_can_encode_frame(s_rec.tx, rec_output_max_len(), s_frame_sequence,
                                       &s_rec.can_q[s_rec.can_head], s_rec.can_count,
                                       ovf, s_rec.link_dropped, &packed);
-        } else {
+            break;
+        case REC_KIND_UART:
             len = sb_uart_encode_frame(s_rec.tx, rec_output_max_len(), s_rec.uart_seq, s_uart_baud,
                                        &s_rec.uart_q[s_rec.uart_head], s_rec.uart_count, ovf, &packed);
+            break;
+        case REC_KIND_CTR:
+        default:
+            len = sb_ctr_encode_frame(s_rec.tx, rec_output_max_len(), s_rec.dio_seq,
+                                      &s_rec.ctr_q[s_rec.ctr_head], s_rec.ctr_count,
+                                      s_rec.dio_link_dropped, &packed);
+            break;
         }
         if (len == 0 || packed == 0) {
             s_rec.mtu_too_small++;
@@ -755,18 +848,30 @@ static bool rec_send_queued(void)
             return false;
         }
         s_stats.frames_sent++;
-        rec_overflow_reported(ovf);
-        if (is_can) {
+        switch (kind) {
+        case REC_KIND_CAN:
+            rec_overflow_reported(ovf);
             s_frame_sequence++;
             s_rec.can_head += packed;
             s_rec.can_count -= packed;
             s_rec.can_sent += (uint32_t)packed;
             s_rec.link_dropped = false;
-        } else {
+            break;
+        case REC_KIND_UART:
+            rec_overflow_reported(ovf);
             s_rec.uart_seq++;
             s_rec.uart_head += packed;
             s_rec.uart_count -= packed;
             s_rec.uart_sent += (uint32_t)packed;
+            break;
+        case REC_KIND_CTR:
+        default:
+            s_rec.dio_seq++;
+            s_rec.ctr_head += packed;
+            s_rec.ctr_count -= packed;
+            s_rec.ctr_sent += (uint32_t)packed;
+            s_rec.dio_link_dropped = false;
+            break;
         }
     }
     return true;
@@ -789,15 +894,16 @@ static void rec_log_status_if_due(TickType_t now, TickType_t *last_stats_log)
     last_uart = s_rec.uart_sent;
 
     ESP_LOGI(TAG,
-             "REC: CAN %u/s UART %u/s to BLE | can=%u/%u uart=%u/%u (decoded/sent) no_client=%u overrun=%u | "
-             "resync=%u skipped=%u | fpga_dropped=%u samples | frames ok=%u bad sync/len/crc=%u/%u/%u "
+             "REC: CAN %u/s UART %u/s to BLE | can=%u/%u uart=%u/%u ctr=%u/%u (decoded/sent) no_client=%u overrun=%u | "
+             "resync=%u skipped=%u | fpga_dropped=%u records (total %u) | frames ok=%u bad sync/len/crc=%u/%u/%u "
              "ctrl_bad=%u ack_rej=%u | reads=%u spi_err=%u | BLE frames=%u tx_fail=%u mtu_small=%u",
              (unsigned)can_rps, (unsigned)uart_rps,
              (unsigned)ps->can_records, (unsigned)s_rec.can_sent,
              (unsigned)ps->uart_records, (unsigned)s_rec.uart_sent,
+             (unsigned)ps->ctr_records, (unsigned)s_rec.ctr_sent,
              (unsigned)s_rec.no_client, (unsigned)s_rec.overrun,
              (unsigned)ps->resyncs, (unsigned)ps->skipped_bytes,
-             (unsigned)ls->fpga_dropped, (unsigned)ls->frames_ok, (unsigned)ls->bad_sync,
+             (unsigned)ls->fpga_dropped, (unsigned)s_rec.fpga_dropped_total, (unsigned)ls->frames_ok, (unsigned)ls->bad_sync,
              (unsigned)ls->bad_len, (unsigned)ls->bad_crc, (unsigned)ls->ctrl_bad, (unsigned)ls->ack_rejected,
              (unsigned)s_stats.transactions, (unsigned)s_stats.spi_errors,
              (unsigned)s_stats.frames_sent, (unsigned)s_stats.tx_failures, (unsigned)s_rec.mtu_too_small);
@@ -814,6 +920,8 @@ static void fpga_spi_rec_task(void *arg)
     (void)arg;
 
     while (1) {
+        // Every iteration, including the error / disabled paths below.
+        publish_link_stats();
         if (!s_task_live) {
             s_task_handle = NULL;
             vTaskDelete(NULL);
@@ -941,7 +1049,7 @@ static void live_start(const sb_stream_output_t *output)
                  (unsigned)CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES,
                  (unsigned)CONFIG_SIGNALBENCH_FPGA_SPI_CLOCK_HZ,
                  (unsigned)CONFIG_SIGNALBENCH_FPGA_SPI_POLL_PERIOD_MS,
-                 CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS ? ", payload = CAN/UART records -> CAN/UART TLVs" :
+                 CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS ? ", payload = CAN/UART/counter records -> CAN/UART/DIO TLVs" :
                  (CONFIG_SIGNALBENCH_FPGA_SPI_CHECK_COUNTER ? ", checking the FPGA test counter" : ""));
     }
 }

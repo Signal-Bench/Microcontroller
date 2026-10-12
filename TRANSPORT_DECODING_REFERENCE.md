@@ -479,6 +479,7 @@ Recommended behavior on unknown data:
 | `0x30` | DIO Channel Mask | 1 | Selected channel mask |
 | `0x31` | DIO State | 1 | DIO state byte |
 | `0x32` | DIO Pattern | 4 | State, inverted state, frame counter LE |
+| `0x33` | DIO Edge Counter | 10 | u32 rise LE, u32 ts_us LE, u8 glitch, u8 flags (section 11) |
 | `0x40` | CAN ID | 4 | CAN ID, LE |
 | `0x41` | CAN DLC | 1 | CAN DLC |
 | `0x42` | CAN Data | Var | CAN payload bytes |
@@ -486,16 +487,17 @@ Recommended behavior on unknown data:
 | `0x44` | CAN Timestamp | 4 | Bit times, LE |
 | `0x50` | UART Baud | 4 | Baud, LE |
 | `0x51` | UART Data | Var | UART bytes (binary in sniffer runs) |
-| `0x52` | UART Channel | 1 | 0 RS-232 RX, 1 RS-232 TX, 2 RS-485 |
+| `0x52` | UART Channel | 1 | 0 RS-232 RX, 1 RS-232 TX, 2 RS-485, 3 probe P1.9 |
 | `0x53` | UART Status | 1 | Framing / break / dropped bits |
 | `0x54` | UART Timestamp | 4 | us of the run's first byte, LE |
 | `0xB0` | Battery Status | 16 | Transport 0x10, section 11 |
+| `0xB2` | Link Stats | 24 | Transport 0x10, six u32 LE, section 11 |
 
 ## 11. Sniffer records over BLE (can-battery-test build)
 
 Source of truth: `validation/battery_can_chain/CONTRACT.md` (SignalBench repo).
 Built when `CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS=y`. Sequence numbers are
-per transport (CAN, UART and System each count independently). Receivers must
+per transport (CAN, UART, DIO and System each count independently). Receivers must
 skip unknown TLV types.
 
 ### CAN (Transport `0x03`): one or more record groups, each starting with `0x40`
@@ -521,7 +523,7 @@ Example (seq 7, ID 0x123, DLC 8):
 | TLV | Len | Content |
 | --- | --- | --- |
 | `0x03` Overflow | 2 | as for CAN |
-| `0x52` UART Channel | 1 | 0 = RS-232 RX_IN (P1.7), 1 = RS-232 TX_IN (P1.8), 2 = RS-485 (P1.3/P1.4) |
+| `0x52` UART Channel | 1 | 0 = RS-232 RX_IN (P1.7), 1 = RS-232 TX_IN (P1.8), 2 = RS-485 (P1.3/P1.4), 3 = probe UART P1.9 (CONTRACT.md 7.1, `CONFIG_SIGNALBENCH_FPGA_UART3_BAUD`, default 115200) |
 | `0x50` UART Baud | 4 | LE, per channel (inside the group) |
 | `0x54` UART Timestamp | 4 | us since FPGA reset of the run's first byte, LE |
 | `0x51` UART Data | n | consecutive bytes of that channel |
@@ -538,6 +540,20 @@ full packet.
 52 01 00  50 04 00 C2 01 00  54 04 FC 08 00 00  51 01 21
 ```
 
+### DIO (Transport `0x02`): P1.10 edge counter, one FPGA counter record every 100 ms
+
+`0x30` DIO Channel Mask = `0x02` (PROBE2), then one or more `0x33` (receivers must
+handle repeats). No Overflow TLV: drops are reported by CAN/UART frames and `0xB2`.
+
+| TLV | Len | Content (LE) |
+| --- | --- | --- |
+| `0x33` DIO Edge Counter | 10 | u32 rise (filtered rising edges since FPGA configuration), u32 ts_us (since configuration), u8 glitch (rejected transitions since the previous record, saturating 255), u8 flags: bit0 level, bit1 record dropped, bit2 link dropped since previous DIO SB frame |
+
+```text
+53 42 01 02 09 00 12 00  01 01 02  30 01 02
+33 0A E8 03 00 00  00 E1 F5 05  03  03
+```
+
 ### System (Transport `0x10`): battery status, every 5 s and once before SOCF power-off
 
 | TLV | Len | Content (LE) |
@@ -551,3 +567,17 @@ invalid. Unreadable fields: 0xFFFF / 0x7FFF / 0xFF.
 53 42 01 00 02 00 15 00  01 01 10  B0 10
 45 23 01 00  80 0E  06 FF  39  80 02  7E 04  89 01  00
 ```
+
+Every Battery frame (including the final state-2 frame) also carries `0xB2` Link
+Stats right after `0xB0` (frame 55 bytes, tlv_len 47), unless the ATT MTU is below
+58, when `0xB0` goes alone. Six u32 LE, cumulative since ESP boot, `0xFFFFFFFF` =
+no such counter:
+
+| # | Field | Source |
+| --- | --- | --- |
+| 1 | spi_transactions | completed FPGA SPI reads |
+| 2 | link_frames_ok | link frames that passed sync/len/CRC |
+| 3 | link_errors | bad sync + bad len + bad CRC + FPGA ctrl_bad + link resyncs + record-parser resyncs + record queue overruns + SPI driver errors |
+| 4 | fpga_records_dropped | sum of the FPGA header `dropped` (records, any type) deltas: FPGA buffer full, which is where BLE backpressure ends up |
+| 5 | ble_frames_sent | notifications the BLE stack accepted, all transports (incl. System) |
+| 6 | ble_failures_or_drops | `esp_ble_gatts_send_indicate` errors + records discarded on the ESP because no subscriber was ready. Flow-control refusals (no L2CAP buffer / congested) are NOT counted: the frame is retried and the FPGA keeps the unacked records |

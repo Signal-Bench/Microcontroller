@@ -79,20 +79,46 @@ bool sb_uart_rec_decode(const uint8_t rec[SB_UART_REC_LEN], sb_uart_record_t *ou
     return true;
 }
 
-static uint8_t rec_len_for(uint8_t start)
+bool sb_ctr_rec_decode(const uint8_t rec[SB_CTR_REC_LEN], sb_ctr_record_t *out)
 {
-    if (start == SB_CAN_REC_START) {
-        return (uint8_t)SB_CAN_REC_LEN;
+    if (rec == NULL || out == NULL ||
+        rec[0] != SB_CTR_REC_START || rec[SB_CTR_REC_LEN - 1u] != SB_CTR_REC_END) {
+        return false;
     }
-    if (start == SB_UART_REC_START) {
-        return (uint8_t)SB_UART_REC_LEN;
-    }
-    return 0u;
+    out->level = (rec[1] & SB_CTR_REC_LEVEL) != 0u;
+    out->dropped = (rec[1] & SB_CTR_REC_DROPPED) != 0u;
+    out->rise = get_be32(&rec[2]);
+    out->timestamp = get_be32(&rec[6]);
+    out->glitch = rec[10];
+    return true;
 }
 
+// Length selected by a start marker; 0 = not a start marker.
+static uint8_t rec_len_for(uint8_t start)
+{
+    switch (start) {
+    case SB_CAN_REC_START:
+        return (uint8_t)SB_CAN_REC_LEN;
+    case SB_UART_REC_START:
+        return (uint8_t)SB_UART_REC_LEN;
+    case SB_CTR_REC_START:
+        return (uint8_t)SB_CTR_REC_LEN;
+    default:
+        return 0u;
+    }
+}
+
+// End marker matching a start marker (only called after rec_len_for() != 0).
 static uint8_t rec_end_for(uint8_t start)
 {
-    return (start == SB_CAN_REC_START) ? (uint8_t)SB_CAN_REC_END : (uint8_t)SB_UART_REC_END;
+    switch (start) {
+    case SB_CAN_REC_START:
+        return (uint8_t)SB_CAN_REC_END;
+    case SB_UART_REC_START:
+        return (uint8_t)SB_UART_REC_END;
+    default:
+        return (uint8_t)SB_CTR_REC_END;
+    }
 }
 
 static void lose_lock(sb_link_rec_parser_t *p)
@@ -148,37 +174,48 @@ static void process(sb_link_rec_parser_t *p, sb_link_rec_out_t *out)
             }
             (void)sb_can_rec_decode(p->buf, &out->can[out->can_n++]);
             p->stats.can_records++;
-        } else {
+        } else if (len == SB_UART_REC_LEN) {
             if (out->uart_n >= out->uart_cap) {
                 break;
             }
             (void)sb_uart_rec_decode(p->buf, &out->uart[out->uart_n++]);
             p->stats.uart_records++;
+        } else {
+            if (out->ctr_n >= out->ctr_cap) {
+                break;
+            }
+            (void)sb_ctr_rec_decode(p->buf, &out->ctr[out->ctr_n++]);
+            p->stats.ctr_records++;
         }
         p->locked = true;
         consume_front(p, len);
     }
 }
 
-// Records one input byte can complete at most: one, or (after a resync inside a
-// buffered CAN-length window) up to SB_CAN_REC_LEN / SB_UART_REC_LEN + 1 UART records.
+// Records of one type that one input byte can complete at most: one, or (after a
+// resync inside a buffered window of up to SB_LINK_REC_MAX_LEN bytes) up to
+// MAX_LEN / LEN + 1.
 #define FEED_CAN_HEADROOM  1u
-#define FEED_UART_HEADROOM ((SB_CAN_REC_LEN / SB_UART_REC_LEN) + 1u)
+#define FEED_UART_HEADROOM ((SB_LINK_REC_MAX_LEN / SB_UART_REC_LEN) + 1u)
+#define FEED_CTR_HEADROOM  ((SB_LINK_REC_MAX_LEN / SB_CTR_REC_LEN) + 1u)
 
 size_t sb_link_rec_feed(sb_link_rec_parser_t *p, const uint8_t *data, size_t len, sb_link_rec_out_t *out)
 {
     size_t i = 0u;
 
     if (p == NULL || out == NULL || (data == NULL && len > 0u) ||
-        (out->can == NULL && out->can_cap > 0u) || (out->uart == NULL && out->uart_cap > 0u)) {
+        (out->can == NULL && out->can_cap > 0u) || (out->uart == NULL && out->uart_cap > 0u) ||
+        (out->ctr == NULL && out->ctr_cap > 0u)) {
         return 0u;
     }
     out->can_n = 0u;
     out->uart_n = 0u;
+    out->ctr_n = 0u;
 
     while (i < len &&
            (out->can_cap - out->can_n) >= FEED_CAN_HEADROOM &&
-           (out->uart_cap - out->uart_n) >= FEED_UART_HEADROOM) {
+           (out->uart_cap - out->uart_n) >= FEED_UART_HEADROOM &&
+           (out->ctr_cap - out->ctr_n) >= FEED_CTR_HEADROOM) {
         const uint8_t b = data[i++];
 
         if (p->fill == 0u && rec_len_for(b) == 0u) {
@@ -410,5 +447,62 @@ size_t sb_uart_encode_frame(uint8_t *out, size_t out_max, uint16_t seq,
     put_le16(&out[6], (uint16_t)(len - SB_FRAME_HDR_LEN));
 
     *n_packed = used;
+    return len;
+}
+
+// ---------------------------------------------------------------------------
+// Edge-counter records -> DIO SB frame (CONTRACT.md section 7.2)
+// ---------------------------------------------------------------------------
+
+size_t sb_ctr_encode_frame(uint8_t *out, size_t out_max, uint16_t seq,
+                           const sb_ctr_record_t *recs, size_t n,
+                           bool link_dropped, size_t *n_packed)
+{
+    size_t len = SB_FRAME_HDR_LEN;
+    size_t packed = 0u;
+    uint8_t flags = link_dropped ? (uint8_t)SB_FRAME_FLAG_DROPPED : 0u;
+
+    if (n_packed == NULL) {
+        return 0u;
+    }
+    *n_packed = 0u;
+    if (out == NULL || recs == NULL || n == 0u || out_max < SB_CTR_FRAME_MIN_LEN) {
+        return 0u;
+    }
+
+    out[len++] = TLV_TRANSPORT;
+    out[len++] = 1u;
+    out[len++] = SB_DIO_TRANSPORT;
+    out[len++] = SB_TLV_DIO_CHAN_MASK;
+    out[len++] = 1u;
+    out[len++] = SB_DIO_PROBE2_MASK;
+
+    while (packed < n && (len + SB_CTR_GROUP_LEN) <= out_max) {
+        const sb_ctr_record_t *r = &recs[packed];
+
+        out[len++] = SB_TLV_DIO_EDGE_CTR;
+        out[len++] = SB_DIO_EDGE_CTR_LEN;
+        put_le32(&out[len], r->rise);
+        len += 4u;
+        put_le32(&out[len], r->timestamp);
+        len += 4u;
+        out[len++] = r->glitch;
+        out[len++] = (uint8_t)((r->level ? SB_CTR_FLAG_LEVEL : 0u) |
+                               (r->dropped ? SB_CTR_FLAG_REC_DROPPED : 0u) |
+                               (link_dropped ? SB_CTR_FLAG_LINK_DROPPED : 0u));
+        if (r->dropped) {
+            flags |= SB_FRAME_FLAG_DROPPED;
+        }
+        packed++;
+    }
+
+    out[0] = SB_FRAME_MAGIC_0;
+    out[1] = SB_FRAME_MAGIC_1;
+    out[2] = SB_FRAME_VERSION;
+    out[3] = flags;
+    put_le16(&out[4], seq);
+    put_le16(&out[6], (uint16_t)(len - SB_FRAME_HDR_LEN));
+
+    *n_packed = packed;
     return len;
 }

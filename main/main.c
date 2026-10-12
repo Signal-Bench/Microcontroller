@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Unlicense OR CC0-1.0
  */
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include "esp_system.h"
@@ -22,6 +23,7 @@
 #include "sdkconfig.h"
 #include "fpga_spi_live/signalbench_fpga_spi_frame.h"
 #include "fpga_spi_live/signalbench_link_records.h"
+#include "fpga_spi_live/signalbench_fpga_spi_live.h"
 #include "signalbench_battery_frame.h"
 
 #ifndef CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX
@@ -109,6 +111,17 @@ static uint16_t gatt_mtu = 23;
 // that wait is bounded (1 s) by the caller.
 static volatile uint16_t ble_sendable_max = 0;
 static uint16_t battery_frame_seq = 0;   // Transport 0x10 has its own sequence space
+
+// BLE counters for TLV 0xB2 (CONTRACT.md 7.2), cumulative since boot.
+// sb_ble_send_data_stream() runs in two tasks (fpga_spi_live_task and sbb_task),
+// so these are C11 atomics (RV32IMAC: single AMO instruction, no lock).
+//   ble_notify_ok:   notifications the BLE stack accepted.
+//   ble_notify_err:  esp_ble_gatts_send_indicate() errors (frame handed over and
+//                    rejected). A refusal for flow control (no L2CAP buffer,
+//                    congested, not ready) is NOT counted: the caller keeps the
+//                    frame and retries, and the FPGA keeps the unacked records.
+static atomic_uint_fast32_t ble_notify_ok;
+static atomic_uint_fast32_t ble_notify_err;
 
 static const uint16_t primary_service_uuid = ESP_GATT_UUID_PRI_SERVICE;
 static const uint16_t character_declaration_uuid = ESP_GATT_UUID_CHAR_DECLARE;
@@ -211,16 +224,46 @@ bool sb_ble_send_data_stream(const uint8_t *data, size_t len)
         (uint8_t *)data,
         false
     );
-    return err == ESP_OK;
+    if (err != ESP_OK) {
+        (void)atomic_fetch_add_explicit(&ble_notify_err, 1u, memory_order_relaxed);
+        return false;
+    }
+    (void)atomic_fetch_add_explicit(&ble_notify_ok, 1u, memory_order_relaxed);
+    return true;
+}
+
+// TLV 0xB2 Link Stats: FPGA link counters (snapshot from the SPI task) + BLE counters.
+// ble_failures_or_drops = notify API errors + records discarded on the ESP side.
+static void sb_collect_link_stats(sb_link_stats_t *ls)
+{
+    if (!sb_fpga_spi_live_get_link_stats(ls)) {
+        ls->spi_transactions = SB_LINK_STATS_NA;
+        ls->link_frames_ok = SB_LINK_STATS_NA;
+        ls->link_errors = SB_LINK_STATS_NA;
+        ls->fpga_records_dropped = SB_LINK_STATS_NA;
+        ls->ble_failures_or_drops = 0u;
+    }
+    ls->ble_frames_sent = (uint32_t)atomic_load_explicit(&ble_notify_ok, memory_order_relaxed);
+    ls->ble_failures_or_drops += (uint32_t)atomic_load_explicit(&ble_notify_err, memory_order_relaxed);
 }
 
 // ---- Battery SB frame transport for signalbench_board (CONTRACT.md section 2) ----
 // Called from sbb_task only.
+// The frame carries TLV 0xB0 and TLV 0xB2 Link Stats (CONTRACT.md 7.2). If the
+// negotiated MTU cannot hold both (ATT MTU < 58), 0xB0 goes alone rather than
+// not at all; with the usual 247+ MTU that never happens.
 static bool sb_ble_send_battery(const sbb_battery_report_t *report)
 {
-    uint8_t frame[SB_BATTERY_FRAME_LEN];
-    const size_t len = sb_battery_encode_frame(frame, sizeof(frame), battery_frame_seq, report);
+    uint8_t frame[SB_BATTERY_LINK_FRAME_LEN];
+    sb_link_stats_t ls;
+    size_t len;
 
+    sb_collect_link_stats(&ls);
+    if (sb_ble_max_payload() >= SB_BATTERY_LINK_FRAME_LEN) {
+        len = sb_battery_encode_frame_ex(frame, sizeof(frame), battery_frame_seq, report, &ls);
+    } else {
+        len = sb_battery_encode_frame(frame, sizeof(frame), battery_frame_seq, report);
+    }
     if (len == 0 || !sb_ble_send_data_stream(frame, len)) {
         return false;
     }

@@ -1,7 +1,7 @@
-// Host tests for signalbench_link_records.c (CAN/UART record demux and the CAN
-// and UART SB frame encoders) and signalbench_battery_frame.c.
+// Host tests for signalbench_link_records.c (CAN/UART/counter record demux and the
+// CAN, UART and DIO SB frame encoders) and signalbench_battery_frame.c (0xB0 + 0xB2).
 //
-// Expected bytes are written out by hand from CONTRACT.md sections 1, 2, 4, 5
+// Expected bytes are written out by hand from CONTRACT.md sections 1, 2, 4, 5, 7
 // (validation/battery_can_chain/CONTRACT.md), not produced by the code under
 // test. Optional argument: a vectors file from the FPGA testbench (see
 // replay_vectors()).
@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
@@ -52,6 +53,13 @@ static const uint8_t REC_CAN_EXT_DLC0[20] = {
 static const uint8_t REC_UART_1K[8] = { 0xC5, 0x40, 0x4B, 0x00, 0x00, 0x0B, 0xB8, 0x5A };
 // UART chan 2 (RS-485), framing error, data 0x7F, ts 1,000,000 us (0x000F4240).
 static const uint8_t REC_UART_2FERR[8] = { 0xC5, 0xA0, 0x7F, 0x00, 0x0F, 0x42, 0x40, 0x5A };
+// UART chan 3 (probe P1.9, section 7.1), data 'P', ts 10000 us (0x00002710).
+static const uint8_t REC_UART_3P[8] = { 0xC5, 0xC0, 0x50, 0x00, 0x00, 0x27, 0x10, 0x5A };
+// Counter record (section 7.1): level 1, dropped, rise 1000 (0x3E8), ts 100,000,000 us
+// (0x05F5E100), glitch 3.
+static const uint8_t REC_CTR[12] = { 0xE7, 0x88, 0x00, 0x00, 0x03, 0xE8, 0x05, 0xF5, 0xE1, 0x00, 0x03, 0x7E };
+// Counter record: level 0, not dropped, rise 0xFFFFFFFF (wrap edge), ts 0x12345678, glitch 255.
+static const uint8_t REC_CTR_SAT[12] = { 0xE7, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x12, 0x34, 0x56, 0x78, 0xFF, 0x7E };
 
 static sb_can_record_t can_rec(const uint8_t *raw)
 {
@@ -80,6 +88,18 @@ static void test_decode(void)
     CHECK(u.chan == 1u && u.data == 'K' && !u.framing_err && !u.brk && !u.dropped && u.timestamp == 3000u);
     CHECK(sb_uart_rec_decode(REC_UART_2FERR, &u));
     CHECK(u.chan == 2u && u.data == 0x7Fu && u.framing_err && !u.brk && u.timestamp == 1000000u);
+    CHECK(sb_uart_rec_decode(REC_UART_3P, &u));
+    CHECK(u.chan == 3u && u.data == 'P' && !u.framing_err && !u.brk && !u.dropped && u.timestamp == 10000u);
+
+    sb_ctr_record_t k;
+    CHECK(sb_ctr_rec_decode(REC_CTR, &k));
+    CHECK(k.level && k.dropped && k.rise == 1000u && k.timestamp == 100000000u && k.glitch == 3u);
+    CHECK(sb_ctr_rec_decode(REC_CTR_SAT, &k));
+    CHECK(!k.level && !k.dropped && k.rise == 0xFFFFFFFFu && k.timestamp == 0x12345678u && k.glitch == 255u);
+    uint8_t bad_ctr[12];
+    memcpy(bad_ctr, REC_CTR, 12);
+    bad_ctr[11] = 0x7F;
+    CHECK(!sb_ctr_rec_decode(bad_ctr, &k));
 
     uint8_t bad[20];
     memcpy(bad, REC_CAN_STD, 20);
@@ -190,7 +210,7 @@ static void test_can_packing(void)
 // UART SB frame encoder
 // ---------------------------------------------------------------------------
 
-static const uint32_t BAUD[SB_UART_CHANNELS] = { 115200u, 9600u, 115200u };
+static const uint32_t BAUD[SB_UART_CHANNELS] = { 115200u, 9600u, 115200u, 115200u };
 
 static sb_uart_record_t ur(uint8_t chan, uint8_t data, uint32_t ts)
 {
@@ -328,6 +348,78 @@ static void test_uart_gap_and_full(void)
     CHECK(sb_uart_encode_frame(out, SB_UART_FRAME_MIN_LEN - 1, 0, BAUD, many, 300, 0, &packed) == 0);
 }
 
+static void test_uart_channel3(void)
+{
+    // Probe UART P1.9 (section 7.2): 0x52 = 3, 0x50 = 115200. "PB" at 115200 (87 us apart),
+    // then a ch0 byte: two runs.
+    const sb_uart_record_t recs[] = { ur(3, 'P', 10000), ur(3, 'B', 10087), ur(0, 'x', 10100) };
+    uint8_t out[244];
+    size_t packed = 0;
+    static const uint8_t exp[] = {
+        0x53, 0x42, 0x01, 0x00, 0x03, 0x00, 0x28, 0x00,   // seq 3, tlv_len 40
+        0x01, 0x01, 0x04,
+        0x52, 0x01, 0x03,                                 // channel 3 = probe P1.9
+        0x50, 0x04, 0x00, 0xC2, 0x01, 0x00,               // 115200
+        0x54, 0x04, 0x10, 0x27, 0x00, 0x00,               // ts 10000
+        0x51, 0x02, 'P', 'B',
+        0x52, 0x01, 0x00, 0x50, 0x04, 0x00, 0xC2, 0x01, 0x00, 0x54, 0x04, 0x74, 0x27, 0x00, 0x00,
+        0x51, 0x01, 'x',
+    };
+    const size_t len = sb_uart_encode_frame(out, sizeof(out), 3, BAUD, recs, 3, 0, &packed);
+    check_bytes("UART channel 3", out, len, exp, sizeof(exp));
+    CHECK(packed == 3);
+}
+
+// ---------------------------------------------------------------------------
+// DIO (edge counter) SB frame encoder, section 7.2
+// ---------------------------------------------------------------------------
+
+static void test_ctr_encode(void)
+{
+    sb_ctr_record_t k[2];
+    uint8_t out[244];
+    size_t packed = 0;
+
+    assert(sb_ctr_rec_decode(REC_CTR, &k[0]));
+    assert(sb_ctr_rec_decode(REC_CTR_SAT, &k[1]));
+
+    static const uint8_t exp_one[] = {
+        0x53, 0x42, 0x01, 0x02, 0x09, 0x00, 0x12, 0x00,   // flags dropped (record), seq 9, tlv_len 18
+        0x01, 0x01, 0x02,                                 // Transport = DIO
+        0x30, 0x01, 0x02,                                 // Channel Mask = PROBE2
+        0x33, 0x0A,
+        0xE8, 0x03, 0x00, 0x00,                           // rise 1000 LE
+        0x00, 0xE1, 0xF5, 0x05,                           // ts 100,000,000 us LE
+        0x03,                                             // glitch 3
+        0x03,                                             // flags: level | record dropped
+    };
+    size_t len = sb_ctr_encode_frame(out, sizeof(out), 9, k, 1, false, &packed);
+    check_bytes("DIO counter, one record", out, len, exp_one, sizeof(exp_one));
+    CHECK(packed == 1);
+
+    // Two records in one frame (receivers must handle repeats), link dropped -> bit2 on both.
+    static const uint8_t exp_two[] = {
+        0x53, 0x42, 0x01, 0x02, 0x0A, 0x00, 0x1E, 0x00,   // tlv_len 30
+        0x01, 0x01, 0x02,
+        0x30, 0x01, 0x02,
+        0x33, 0x0A, 0xE8, 0x03, 0x00, 0x00, 0x00, 0xE1, 0xF5, 0x05, 0x03, 0x07,
+        0x33, 0x0A, 0xFF, 0xFF, 0xFF, 0xFF, 0x78, 0x56, 0x34, 0x12, 0xFF, 0x04,
+    };
+    len = sb_ctr_encode_frame(out, sizeof(out), 10, k, 2, true, &packed);
+    check_bytes("DIO counter, two records + link dropped", out, len, exp_two, sizeof(exp_two));
+    CHECK(packed == 2);
+
+    // Clean record, no drops: header flags 0.
+    len = sb_ctr_encode_frame(out, sizeof(out), 0, &k[1], 1, false, &packed);
+    CHECK(len == SB_CTR_FRAME_MIN_LEN && out[3] == 0x00 && out[25] == 0x00);
+    // Packing limit: room for exactly one group.
+    len = sb_ctr_encode_frame(out, SB_CTR_FRAME_MIN_LEN + SB_CTR_GROUP_LEN - 1u, 0, k, 2, false, &packed);
+    CHECK(len == SB_CTR_FRAME_MIN_LEN && packed == 1);
+    CHECK(sb_ctr_encode_frame(out, SB_CTR_FRAME_MIN_LEN - 1u, 0, k, 2, false, &packed) == 0 && packed == 0);
+    CHECK(sb_ctr_encode_frame(out, sizeof(out), 0, k, 0, false, &packed) == 0 && packed == 0);
+    CHECK(SB_CTR_FRAME_MIN_LEN == 26u);
+}
+
 // ---------------------------------------------------------------------------
 // Demux parser
 // ---------------------------------------------------------------------------
@@ -335,22 +427,25 @@ static void test_uart_gap_and_full(void)
 typedef struct {
     sb_can_record_t can[64];
     sb_uart_record_t uart[64];
-    size_t nc, nu;
+    sb_ctr_record_t ctr[64];
+    size_t nc, nu, nk;
 } collected_t;
 
 static void feed_chunks(sb_link_rec_parser_t *p, const uint8_t *s, size_t len, size_t chunk, collected_t *c)
 {
     sb_can_record_t cq[SB_CAN_REC_LEN];
     sb_uart_record_t uq[SB_CAN_REC_LEN];
+    sb_ctr_record_t kq[SB_CAN_REC_LEN];
     size_t off = 0;
 
     while (off < len) {
         const size_t n = (len - off < chunk) ? (len - off) : chunk;
-        sb_link_rec_out_t out = { .can = cq, .can_cap = 4, .uart = uq, .uart_cap = 8 };
+        sb_link_rec_out_t out = { .can = cq, .can_cap = 4, .uart = uq, .uart_cap = 8, .ctr = kq, .ctr_cap = 8 };
         const size_t used = sb_link_rec_feed(p, &s[off], n, &out);
         assert(used == n);
         for (size_t i = 0; i < out.can_n; i++) c->can[c->nc++] = cq[i];
         for (size_t i = 0; i < out.uart_n; i++) c->uart[c->nu++] = uq[i];
+        for (size_t i = 0; i < out.ctr_n; i++) c->ctr[c->nk++] = kq[i];
         off += n;
     }
 }
@@ -381,6 +476,73 @@ static void test_demux_mixed(void)
         CHECK(c.can[0].id == 0x123u && c.can[1].id == 0x1ABCDEF0u);
         CHECK(c.uart[0].chan == 1 && c.uart[1].chan == 2 && c.uart[1].framing_err && c.uart[2].data == 'K');
         CHECK(p.stats.resyncs == 0 && p.stats.skipped_bytes == 0 && p.fill == 0);
+    }
+}
+
+// All three record types interleaved, including UART channel 3 and back-to-back
+// counter records, at every chunk size; and the parser's own counts.
+static void test_demux_with_counter(void)
+{
+    uint8_t s[256];
+    size_t n = 0;
+
+    n = append(s, n, REC_CTR, 12);
+    n = append(s, n, REC_UART_3P, 8);
+    n = append(s, n, REC_CAN_STD, 20);
+    n = append(s, n, REC_CTR_SAT, 12);
+    n = append(s, n, REC_CTR, 12);
+    n = append(s, n, REC_UART_3P, 8);
+    n = append(s, n, REC_UART_1K, 8);
+    n = append(s, n, REC_CTR_SAT, 12);
+
+    for (size_t chunk = 1; chunk <= n; chunk++) {
+        sb_link_rec_parser_t p;
+        collected_t c = {0};
+        sb_link_rec_parser_init(&p);
+        feed_chunks(&p, s, n, chunk, &c);
+        CHECK(c.nc == 1 && c.nu == 3 && c.nk == 4);
+        CHECK(c.nk == 4 && c.ctr[0].rise == 1000u && c.ctr[1].rise == 0xFFFFFFFFu &&
+              c.ctr[2].dropped && c.ctr[3].glitch == 255u);
+        CHECK(c.nu == 3 && c.uart[0].chan == 3 && c.uart[1].chan == 3 && c.uart[2].chan == 1);
+        CHECK(p.stats.ctr_records == 4 && p.stats.uart_records == 3 && p.stats.can_records == 1);
+        CHECK(p.stats.resyncs == 0 && p.stats.skipped_bytes == 0 && p.fill == 0);
+    }
+
+    // Resync: a false 0xE7 (no 0x7E at +11) in junk, and a counter record with a
+    // corrupt end marker, are skipped; everything after them is recovered.
+    uint8_t bad_ctr[12];
+    memcpy(bad_ctr, REC_CTR, 12);
+    bad_ctr[11] = 0x00;
+    static const uint8_t junk[] = { 0x11, 0xE7, 0x22, 0x33 };
+    n = 0;
+    n = append(s, n, junk, sizeof(junk));
+    n = append(s, n, REC_CTR_SAT, 12);                    // recovered
+    n = append(s, n, bad_ctr, 12);                        // lost -> resync
+    n = append(s, n, REC_UART_3P, 8);                     // recovered
+    n = append(s, n, REC_CTR, 12);                        // recovered (locked)
+
+    for (size_t chunk = 1; chunk <= n; chunk++) {
+        sb_link_rec_parser_t p;
+        collected_t c = {0};
+        sb_link_rec_parser_init(&p);
+        feed_chunks(&p, s, n, chunk, &c);
+        CHECK(c.nk == 2 && c.nu == 1 && c.nc == 0);
+        CHECK(c.nk == 2 && c.ctr[0].rise == 0xFFFFFFFFu && c.ctr[1].rise == 1000u);
+        CHECK(c.nu == 1 && c.uart[0].chan == 3 && c.uart[0].data == 'P');
+        CHECK(p.stats.resyncs == 1);
+        CHECK(p.stats.skipped_bytes == sizeof(junk) + 12u);
+        CHECK(p.fill == 0);
+    }
+
+    // A queue too small for the worst case stops the feed early instead of overrunning.
+    {
+        sb_link_rec_parser_t p;
+        sb_can_record_t cq[4];
+        sb_uart_record_t uq[8];
+        sb_ctr_record_t kq[1];
+        sb_link_rec_out_t out = { .can = cq, .can_cap = 4, .uart = uq, .uart_cap = 8, .ctr = kq, .ctr_cap = 1 };
+        sb_link_rec_parser_init(&p);
+        CHECK(sb_link_rec_feed(&p, REC_CTR, 12, &out) == 0 && out.ctr_n == 0);
     }
 }
 
@@ -463,13 +625,41 @@ static void test_battery_frame(void)
     len = sb_battery_encode_frame(out, sizeof(out), 0xFFFF, &f);
     CHECK(len == 29 && out[4] == 0xFF && out[5] == 0xFF && out[19] == 0xFF && out[20] == 0x7F && out[28] == 0x02);
     CHECK(sb_battery_encode_frame(out, 28, 0, &r) == 0);
+
+    // 0xB0 + 0xB2 Link Stats (section 7.2): six u32 LE, 0xFFFFFFFF = no such counter.
+    const sb_link_stats_t ls = {
+        .spi_transactions = 0x01020304u, .link_frames_ok = 0x00010000u, .link_errors = 7u,
+        .fpga_records_dropped = 0u, .ble_frames_sent = 0x0000ABCDu, .ble_failures_or_drops = SB_LINK_STATS_NA,
+    };
+    static const uint8_t exp_ls[] = {
+        0x53, 0x42, 0x01, 0x00, 0x03, 0x00, 0x2F, 0x00,   // seq 3, tlv_len 47
+        0x01, 0x01, 0x10,
+        0xB0, 0x10,
+        0x45, 0x23, 0x01, 0x00, 0x80, 0x0E, 0x06, 0xFF, 0x39, 0x80, 0x02, 0x7E, 0x04, 0x89, 0x01, 0x02,
+        0xB2, 0x18,                                       // Link Stats, 24 bytes
+        0x04, 0x03, 0x02, 0x01,                           // spi_transactions
+        0x00, 0x00, 0x01, 0x00,                           // link_frames_ok
+        0x07, 0x00, 0x00, 0x00,                           // link_errors
+        0x00, 0x00, 0x00, 0x00,                           // fpga_records_dropped
+        0xCD, 0xAB, 0x00, 0x00,                           // ble_frames_sent
+        0xFF, 0xFF, 0xFF, 0xFF,                           // ble_failures_or_drops: n/a
+    };
+    sbb_battery_report_t s2 = r;
+    s2.state = SBB_BATT_STATE_SOCF_SHUTDOWN;              // the final frame carries 0xB2 too
+    len = sb_battery_encode_frame_ex(out, sizeof(out), 3, &s2, &ls);
+    check_bytes("battery + link stats", out, len, exp_ls, sizeof(exp_ls));
+    CHECK(SB_BATTERY_LINK_FRAME_LEN == 55);
+    CHECK(sb_battery_encode_frame_ex(out, 54, 3, &s2, &ls) == 0);
+    CHECK(sb_battery_encode_frame_ex(out, 29, 3, &s2, NULL) == 29);
 }
 
 // ---------------------------------------------------------------------------
-// Optional: FPGA testbench vectors (fpga_bringup/can_frame_link_board/frames_vectors.txt).
-// Lines "P <hex bytes>" are link payload; lines "C <hex 20 bytes>" / "U <hex 8 bytes>" are
-// the records the testbench pushed, in order. Every expected record must come out of the
-// demux in order. Unknown line types are ignored.
+// Optional: FPGA testbench vectors (fpga_bringup/can_frame_link_board/frames_vectors_esp.txt).
+// Lines "P <hex bytes>" are link payload; lines "C <hex 20 bytes>" / "U <hex 8 bytes>" /
+// "E <hex 12 bytes>" (edge-counter record) are the records the testbench pushed, in order.
+// Every expected record must come out of the demux in order, per type. Unknown line types
+// are ignored. The replay FAILS on a file with no record lines, no payload lines, or zero
+// records decoded (a format mismatch must never pass by comparing nothing).
 // ---------------------------------------------------------------------------
 
 static size_t parse_hex(const char *line, uint8_t *out, size_t cap)
@@ -492,45 +682,96 @@ static int replay_vectors(const char *path)
     size_t cap = 0;
     static uint8_t buf[8192];
     static sb_can_record_t exp_c[4096];
-    static sb_uart_record_t exp_u[4096];
-    size_t nec = 0, neu = 0, gotc = 0, gotu = 0, mism = 0;
+    static sb_uart_record_t exp_u[16384];
+    static sb_ctr_record_t exp_k[4096];
+    size_t nec = 0, neu = 0, nek = 0, gotc = 0, gotu = 0, gotk = 0, mism = 0, np = 0, bad_lines = 0;
+    size_t uart_ch[SB_UART_CHANNELS] = {0};
     sb_link_rec_parser_t p;
 
     if (f == NULL) {
-        printf("vectors: %s not found, skipped\n", path);
-        return 0;
+        printf("vectors: FAIL - %s not found\n", path);
+        return 1;
     }
     sb_link_rec_parser_init(&p);
     while (getline(&line, &cap, f) > 0) {
-        if (line[0] == 'C' && nec < 4096) {
+        if (line[0] == 'C') {
             uint8_t r[20];
-            if (parse_hex(line + 2, r, 20) == 20 && sb_can_rec_decode(r, &exp_c[nec])) nec++;
-        } else if (line[0] == 'U' && neu < 4096) {
+            if (nec < 4096 && parse_hex(line + 2, r, 20) == 20 && sb_can_rec_decode(r, &exp_c[nec])) nec++;
+            else bad_lines++;
+        } else if (line[0] == 'U') {
             uint8_t r[8];
-            if (parse_hex(line + 2, r, 8) == 8 && sb_uart_rec_decode(r, &exp_u[neu])) neu++;
+            if (neu < 16384 && parse_hex(line + 2, r, 8) == 8 && sb_uart_rec_decode(r, &exp_u[neu])) neu++;
+            else bad_lines++;
+        } else if (line[0] == 'E') {
+            uint8_t r[12];
+            if (nek < 4096 && parse_hex(line + 2, r, 12) == 12 && sb_ctr_rec_decode(r, &exp_k[nek])) nek++;
+            else bad_lines++;
         } else if (line[0] == 'P') {
             const size_t n = parse_hex(line + 2, buf, sizeof(buf));
-            sb_can_record_t cq[512];
-            sb_uart_record_t uq[1100];
-            sb_link_rec_out_t out = { .can = cq, .can_cap = 512, .uart = uq, .uart_cap = 1100 };
-            (void)sb_link_rec_feed(&p, buf, n, &out);
+            static sb_can_record_t cq[512];
+            static sb_uart_record_t uq[1100];
+            static sb_ctr_record_t kq[700];
+            sb_link_rec_out_t out = { .can = cq, .can_cap = 512, .uart = uq, .uart_cap = 1100,
+                                      .ctr = kq, .ctr_cap = 700 };
+            np++;
+            if (sb_link_rec_feed(&p, buf, n, &out) != n) mism++;
             for (size_t i = 0; i < out.can_n; i++, gotc++) {
                 if (gotc >= nec || cq[i].id != exp_c[gotc].id || cq[i].timestamp != exp_c[gotc].timestamp) mism++;
             }
             for (size_t i = 0; i < out.uart_n; i++, gotu++) {
-                if (gotu >= neu || uq[i].data != exp_u[gotu].data || uq[i].timestamp != exp_u[gotu].timestamp) mism++;
+                if (gotu >= neu || uq[i].chan != exp_u[gotu].chan || uq[i].data != exp_u[gotu].data ||
+                    uq[i].timestamp != exp_u[gotu].timestamp) mism++;
+                if (uq[i].chan < SB_UART_CHANNELS) uart_ch[uq[i].chan]++;
+            }
+            for (size_t i = 0; i < out.ctr_n; i++, gotk++) {
+                if (gotk >= nek || kq[i].rise != exp_k[gotk].rise || kq[i].timestamp != exp_k[gotk].timestamp ||
+                    kq[i].glitch != exp_k[gotk].glitch || kq[i].level != exp_k[gotk].level) mism++;
             }
         }
     }
     free(line);
     fclose(f);
-    printf("vectors: %zu CAN + %zu UART expected, %zu + %zu decoded, %zu mismatches, %u resyncs\n",
-           nec, neu, gotc, gotu, mism, (unsigned)p.stats.resyncs);
-    if (nec + neu == 0) {
-        printf("vectors: %s has no C/U record lines - wrong format?\n", path);
+    printf("vectors: %s\n", path);
+    printf("vectors: %zu P lines; expected CAN %zu, UART %zu, counter %zu; decoded %zu + %zu + %zu "
+           "(UART ch0/1/2/3 = %zu/%zu/%zu/%zu); %zu mismatches, %zu bad record lines, %u resyncs\n",
+           np, nec, neu, nek, gotc, gotu, gotk, uart_ch[0], uart_ch[1], uart_ch[2], uart_ch[3],
+           mism, bad_lines, (unsigned)p.stats.resyncs);
+    if (nec + neu + nek == 0 || np == 0 || gotc + gotu + gotk == 0) {
+        printf("vectors: FAIL - zero records/payload (no C/U/E or P lines, or nothing decoded): wrong format?\n");
         return 1;
     }
-    return (mism == 0 && gotc == nec && gotu == neu) ? 0 : 1;
+    return (mism == 0 && bad_lines == 0 && gotc == nec && gotu == neu && gotk == nek) ? 0 : 1;
+}
+
+// The replay gate must not pass on nothing: an empty / comment-only file, a file with
+// records but no payload, and a missing file all fail.
+static void test_replay_gate_fails_closed(void)
+{
+    char path[] = "/tmp/sb_vec_gate_XXXXXX";
+    const int fd = mkstemp(path);
+    FILE *f;
+
+    assert(fd >= 0);
+    f = fdopen(fd, "w");
+    assert(f != NULL);
+    fputs("# comment only\n", f);
+    fclose(f);
+    CHECK(replay_vectors(path) == 1);
+
+    f = fopen(path, "w");
+    assert(f != NULL);
+    fputs("E e7 00 00 00 00 01 00 00 00 64 00 7e\n", f);   // record, but no P line
+    fclose(f);
+    CHECK(replay_vectors(path) == 1);
+
+    f = fopen(path, "w");
+    assert(f != NULL);
+    fputs("E e7 80 00 00 00 01 00 00 00 64 00 7e\nP e7 80 00 00 00 01 00 00 00 64 00 7e\n", f);
+    fclose(f);
+    CHECK(replay_vectors(path) == 0);                       // and a good one passes
+
+    (void)remove(path);
+    CHECK(replay_vectors(path) == 1);                       // missing file
 }
 
 int main(int argc, char **argv)
@@ -543,9 +784,13 @@ int main(int argc, char **argv)
     test_uart_interleaved();
     test_uart_framing_break_dropped();
     test_uart_gap_and_full();
+    test_uart_channel3();
+    test_ctr_encode();
     test_demux_mixed();
+    test_demux_with_counter();
     test_demux_misaligned_resync();
     test_battery_frame();
+    test_replay_gate_fails_closed();
     if (argc > 1) {
         fails += replay_vectors(argv[1]);
     }
@@ -553,7 +798,8 @@ int main(int argc, char **argv)
         printf("%d FAILURE(S)\n", fails);
         return 1;
     }
-    printf("PASS: CAN/UART record demux + resync, CAN TLV frames (std/ext/DLC0/RTR/DLC15/dropped/overflow/packing), "
-           "UART runs (interleaved/framing/break/dropped/gap/full/255 cap), battery frame\n");
+    printf("PASS: CAN/UART/counter record demux + resync, CAN TLV frames (std/ext/DLC0/RTR/DLC15/dropped/overflow/packing), "
+           "UART runs (interleaved/framing/break/dropped/gap/full/255 cap/channel 3), DIO edge-counter frames (0x30/0x33), "
+           "battery frame (0xB0, 0xB0+0xB2)\n");
     return 0;
 }

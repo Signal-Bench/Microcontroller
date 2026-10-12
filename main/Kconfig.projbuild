@@ -77,9 +77,11 @@ menu "SignalBench FPGA SPI Live Bring-up"
             bool "Raw samples, forwarded as SPI Data TLVs (spi_frame_stream test counter)"
 
         config SIGNALBENCH_FPGA_PAYLOAD_RECORDS
-            bool "Sniffer records (CAN 20 B + UART 8 B), decoded into CAN / UART TLVs"
+            bool "Sniffer records (CAN 20 B + UART 8 B + counter 12 B), decoded into CAN / UART / DIO TLVs"
             help
-                validation/battery_can_chain/CONTRACT.md sections 1, 2, 4, 5.
+                validation/battery_can_chain/CONTRACT.md sections 1, 2, 4, 5, 7.
+                Edge-counter records (0xE7 ... 0x7E, P1.10) become TLV 0x33 in
+                Transport 0x02 (DIO) SB frames.
                 CAN records (0xAA ... 0x55) become record groups in Transport
                 0x03 SB frames; UART records (0xC5 ... 0x5A) become run groups
                 in Transport 0x04 SB frames; as many groups per BLE packet as
@@ -109,6 +111,16 @@ menu "SignalBench FPGA SPI Live Bring-up"
         depends on SIGNALBENCH_FPGA_PAYLOAD_RECORDS
         range 300 1000000
         default 9600
+
+    config SIGNALBENCH_FPGA_UART3_BAUD
+        int "UART channel 3 baud (Probe UART, P1.9) - must match FPGA UART3_BAUD"
+        depends on SIGNALBENCH_FPGA_PAYLOAD_RECORDS
+        range 300 1000000
+        default 115200
+        help
+            Probe UART, P1.9 (PROBE1 -> U19 -> FPGA pin 32), CONTRACT.md 7.1.
+            Must match the FPGA build's UART3_BAUD. Sent as TLV 0x50 in every
+            channel-3 run group (0x52 = 3) and used for the run-break gap rule.
 
     choice SIGNALBENCH_FPGA_SPI_PIN_PROFILE
         prompt "FPGA SPI pin profile"
