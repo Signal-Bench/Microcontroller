@@ -14,9 +14,10 @@ CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS=y
 # 1 MHz SCK is the rate the board-2 link test passed at (EVT0 2026-10-09).
 CONFIG_SIGNALBENCH_FPGA_CORE_CLOCK_HZ=12000000
 CONFIG_SIGNALBENCH_FPGA_SPI_CLOCK_HZ=1000000
-# 512-byte reads: 488 B payload = 24.4 records per read (4.1 ms at 1 MHz); every 10 ms, or
-# back to back while the FPGA has more -> link ceiling ~5,500 records/s, 2.7x the 2,000/s target.
-CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES=512
+# 2048-byte reads (CONTRACT 7, home run): the 115200 probe UART on P1.9 is ~92 kB/s of 8-byte
+# records; 2,024 B payload per 16.4 ms read at 1 MHz -> ~116 kB/s drain, and ~half the BLE
+# notification rate of 512-byte reads (BLE packets/event was the expected limit).
+CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES=2048
 CONFIG_SIGNALBENCH_FPGA_SPI_POLL_PERIOD_MS=10
 CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_DECODED=y
 # CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_MIRROR_RAW_HEX is not set
