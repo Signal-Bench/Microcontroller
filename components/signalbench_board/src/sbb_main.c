@@ -209,7 +209,8 @@ static bool blink(uint32_t now, uint32_t half_period_ms)
 }
 
 /* LED_A: charger fault 4 Hz > [USB] charging 1 Hz > [USB] charge complete solid >
- *        [battery] low battery (SOC1) 1 Hz > off */
+ *        [battery] low battery (SOC1) 2 Hz > off.
+ * Low battery is deliberately faster than charging (1 Hz) and slower than a fault (4 Hz). */
 static bool amber_on(uint32_t now)
 {
     if (s_work.charger_fault) {
@@ -222,7 +223,7 @@ static bool amber_on(uint32_t now)
         return s_work.charge_full;
     }
     if (s_work.gauge_valid && ((s_work.flags & SBB_GAUGE_FLAG_SOC1) != 0U)) {
-        return blink(now, 500U);
+        return blink(now, 250U);
     }
     return false;
 }

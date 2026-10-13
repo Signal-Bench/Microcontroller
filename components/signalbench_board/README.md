@@ -53,7 +53,7 @@ this component leaves it unchanged.
      re-assert on a top-up recharge (SLUS821J Table 4), so it clears only on USB out, a
      charger fault, or VBAT < 3.9 V. A "full" cell below 3.9 V on USB is the no-cell phantom,
      so the gauge is then ignored for this until USB out.
-  4. Battery only, gauge SOC1 (low battery): blinks at 1 Hz.
+  4. Battery only, gauge SOC1 (low battery): blinks at 2 Hz (faster than charging, slower than a fault).
   5. Otherwise: off.
 * **Button.** PB_INT falls 32 ms into every press and follows the button until release or
   the LTC2954 forced off (~3.1 s: 64 ms + C55 470 nF × 6.4 s/µF). The edge only starts a
