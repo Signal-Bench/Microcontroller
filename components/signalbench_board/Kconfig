@@ -55,9 +55,11 @@ menu "SignalBench board (Charles)"
         bool "Force BQ27411 data-memory reconfiguration on every boot"
         default n
         help
-            Normally the gauge is configured only after a gauge POR (Flags ITPOR=1)
-            or when DesignCapacity() does not match. Learned values (Qmax, Avg I/P
-            Last Run, Delta Voltage) are never overwritten unless still zero.
+            Normally the gauge gets a full configuration (SOFT_RESET exit) only after a
+            gauge POR (Flags ITPOR=1) or when DesignCapacity() does not match; any other
+            difference from the table is rewritten in place (EXIT_RESIM, no OCV). Learned
+            values (Avg I/P Last Run, Delta Voltage) are never overwritten unless still
+            zero (Qmax included).
 
     config SBB_GAUGE_DESIGN_CAPACITY_MAH
         int "Cell design capacity (mAh)"
@@ -89,6 +91,61 @@ menu "SignalBench board (Charles)"
             1200 mAh, above the BQ24232 worst-case termination current (41.5 mA)
             so Flags[FC] sets at charge termination. A build-time check enforces
             > 41.5 mA.
+
+    config SBB_GAUGE_QMAX_SEED_MAH
+        int "Qmax seed for an unlearned gauge (mAh)"
+        range 100 16000
+        default 950
+        help
+            Written as Qmax Cell 0 (normalised to Design Capacity) on a gauge POR or
+            while Qmax reads zero. Never overwrites a learned Qmax. 950: board 2 delivered 905 mAh to SOCF and took 921 mAh to
+            terminate (2026-10-12/13); OCV-to-OCV capacity is a little larger.
+
+    config SBB_GAUGE_RA_SEED_PCT
+        int "R_a table seed scale (% of TI -G1A defaults)"
+        range 10 1000
+        default 100
+        help
+            R_a RAM is seeded (while zero) with TI's -G1A table
+            (102,102,99,107,72,59,62,63,53,47,60,70,140,369,588 mOhm, SLUUAC9A p.48)
+            times this percentage. The bq27411 OTP has no R_a default, and Ra cannot
+            learn up from zero. Board 2 measured ~0.20 ohm at full charge (one point,
+            +/-0.04) vs TI's 0.102: 200 would match that point.
+
+    config SBB_GAUGE_DSG_THRESHOLD
+        int "Gauge Dsg Current Threshold (0.1 h rate units)"
+        range 1 2000
+        default 600
+        help
+            Discharge detected above DesignCapacity / (0.1 h x value): 600 -> 20 mA at
+            1200 mAh. Must be below the lowest on-battery RUN draw (39-42 mA measured
+            streaming; idle RUN not yet measured). TI Typical 167 (72 mA) never saw this
+            board discharge.
+
+    config SBB_GAUGE_CHG_THRESHOLD
+        int "Gauge Chg Current Threshold (0.1 h rate units)"
+        range 1 2000
+        default 600
+        help
+            Charge detected above DesignCapacity / (0.1 h x value): 600 -> 20 mA.
+
+    config SBB_GAUGE_QUIT_CURRENT
+        int "Gauge Quit Current (0.1 h rate units)"
+        range 1 1000
+        default 1000
+        help
+            Relaxation below DesignCapacity / (0.1 h x value): 1000 -> 12 mA. Must be
+            below the Dsg/Chg thresholds and the taper current, and above the 5 mA
+            deadband and the off-state draw (microamps). 1000 is the TRM maximum.
+
+    config SBB_GAUGE_LEARN_DUMP_S
+        int "Console LEARN dump period (s, 0 = off)"
+        range 0 86400
+        default 300
+        help
+            At gauge boot and every period: SBB EVT LEARN (Update Status, Qmax,
+            CONTROL_STATUS learning bits) and SBB EVT LEARN_RA (R_a RAM table).
+            Each dump blocks the board task ~1-2 s (gauge command pacing).
 
     config SBB_GAUGE_WRITE_DEADBAND
         bool "Write TI Typical current Deadband (5 mA, subclass 107)"

@@ -85,6 +85,11 @@ static const char *TAG = "SBB";
 #define SBB_FULL_EDGE_MAX_MA     100
 #define SBB_KILL_CONFIRM_MS      1000U   /* USB absent this long before KILL */
 #define SBB_GAUGE_CFG_RETRY_MS   60000U  /* retry a failed config of a present 0x0421 gauge */
+/* CONTROL_STATUS learning bits [SLUUAS7B Table 4-3 p.19] */
+#define SBB_CTRL_QMAX_UP         (1U << 9)
+#define SBB_CTRL_RES_UP          (1U << 8)
+#define SBB_CTRL_RUP_DIS         (1U << 2)
+#define SBB_CTRL_VOK             (1U << 1)
 #define SBB_STACK_LOG_MS         60000U
 #define SBB_LINE_MAX             192U
 /* SOCF shutdown (CONTRACT.md section 2): final frame + BLE flush must finish within 1 s. */
@@ -825,6 +830,29 @@ static void gauge_store(const sbb_gauge_data_t *d)
     s_work.temp_die_dc = (int16_t)((centi >= 0) ? ((centi + 5) / 10) : ((centi - 5) / 10));
 }
 
+/* Two console events: LEARN (Qmax + status bits) and LEARN_RA (the 15-point R_a RAM table),
+ * split to stay inside SBB_LINE_MAX. Raw units: qmax 16384 = 100 % of Design Capacity,
+ * ra 2^-10 ohm. */
+static void gauge_learn_dump(void)
+{
+    sbb_gauge_learn_t l;
+    const esp_err_t err = sbb_gauge_learn_read(&l);
+
+    if (err != ESP_OK) {
+        sbb_evt("LEARN read_failed err=%s", esp_err_to_name(err));
+        return;
+    }
+    const uint32_t dcap = (uint32_t)CONFIG_SBB_GAUGE_DESIGN_CAPACITY_MAH;
+    const int32_t qmax_mah = (l.qmax_raw >= 0) ? (int32_t)((((uint32_t)l.qmax_raw * dcap) + 8192U) / 16384U) : -1;
+    sbb_evt("LEARN upd=0x%02X qmax=%d qmax_mah=%ld ctrl=0x%04X qmax_up=%u res_up=%u vok=%u rup_dis=%u",
+            (unsigned)l.update_status, (int)l.qmax_raw, (long)qmax_mah, (unsigned)l.ctrl_status,
+            (unsigned)((l.ctrl_status & SBB_CTRL_QMAX_UP) != 0U), (unsigned)((l.ctrl_status & SBB_CTRL_RES_UP) != 0U),
+            (unsigned)((l.ctrl_status & SBB_CTRL_VOK) != 0U), (unsigned)((l.ctrl_status & SBB_CTRL_RUP_DIS) != 0U));
+    sbb_evt("LEARN_RA %d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d",
+            l.ra[0], l.ra[1], l.ra[2], l.ra[3], l.ra[4], l.ra[5], l.ra[6], l.ra[7],
+            l.ra[8], l.ra[9], l.ra[10], l.ra[11], l.ra[12], l.ra[13], l.ra[14]);
+}
+
 static const char *cfg_name(sbb_gauge_cfg_t c)
 {
     switch (c) {
@@ -843,6 +871,7 @@ static void sbb_task(void *arg)
     uint32_t t_detect = 0U;
     uint32_t t_poll = 0U;
     uint32_t t_cfg_retry = 0U;
+    uint32_t t_learn = 0U;
     bool cfg_retry_armed = false;
     (void)arg;
 
@@ -864,9 +893,13 @@ static void sbb_task(void *arg)
                 s_work.chem_id = b.chem_id;
                 s_work.dm_code = b.dm_code;
                 s_work.design_capacity_mah = b.design_capacity_mah;
-                sbb_evt("BOOT gauge_cfg=%s devtype=0x%04X chem=0x%04X dm=0x%02X dcap=%u",
+                sbb_evt("BOOT gauge_cfg=%s devtype=0x%04X chem=0x%04X dm=0x%02X dcap=%u why=%s",
                         cfg_name(b.cfg), (unsigned)b.device_type, (unsigned)b.chem_id,
-                        (unsigned)b.dm_code, (unsigned)b.design_capacity_mah);
+                        (unsigned)b.dm_code, (unsigned)b.design_capacity_mah, b.why);
+                if ((CONFIG_SBB_GAUGE_LEARN_DUMP_S > 0) && (b.device_type == 0x0421U)) {
+                    gauge_learn_dump();
+                }
+                t_learn = sbb_now_ms();
                 gstate = G_RUN;
                 t_poll = sbb_now_ms() - (uint32_t)CONFIG_SBB_GAUGE_POLL_MS; /* poll now */
                 cfg_retry_armed = ((b.cfg == SBB_GAUGE_CFG_FAILED) && (b.device_type == 0x0421U));
@@ -912,6 +945,12 @@ static void sbb_task(void *arg)
                 t_detect = sbb_now_ms();
                 socf_step(false);
             }
+        }
+
+        if ((CONFIG_SBB_GAUGE_LEARN_DUMP_S > 0) && (gstate == G_RUN) &&
+            ((sbb_now_ms() - t_learn) >= ((uint32_t)CONFIG_SBB_GAUGE_LEARN_DUMP_S * 1000U))) {
+            t_learn = sbb_now_ms();
+            gauge_learn_dump();
         }
 
         if ((gstate == G_RUN) && cfg_retry_armed &&

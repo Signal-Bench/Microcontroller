@@ -79,12 +79,24 @@ typedef struct {
     uint16_t chem_id;
     uint8_t  dm_code;
     uint16_t design_capacity_mah;
+    const char *why;        /* config decision: por | marker | force | drift | none */
 } sbb_gauge_boot_t;
+
+/* Impedance Track learning state, for the console LEARN lines. */
+#define SBB_GAUGE_RA_POINTS 15U
+typedef struct {
+    uint16_t ctrl_status;   /* CONTROL_STATUS: bit9 QMAX_UP, bit8 RES_UP, bit2 RUP_DIS, bit1 VOK */
+    uint8_t  update_status; /* State Update Status: bit0 = Qmax learned */
+    int16_t  qmax_raw;      /* Qmax Cell 0, 16384 = 100 % of Design Capacity */
+    int16_t  ra[SBB_GAUGE_RA_POINTS]; /* R_a RAM, 2^-10 ohm */
+} sbb_gauge_learn_t;
 
 /* Blocking (seconds) - paces itself with sbb_sleep_service(), so LEDs/button stay live. */
 void sbb_gauge_boot(sbb_gauge_boot_t *out);
 esp_err_t sbb_gauge_poll(sbb_gauge_data_t *out);
 bool sbb_gauge_present(void);
+/* Blocking ~1-2 s (paced): CONTROL_STATUS + DM blocks 82/0 and 89/0. Read-only. */
+esp_err_t sbb_gauge_learn_read(sbb_gauge_learn_t *out);
 
 /* ---------------- services provided by sbb_main.c ---------------- */
 /* Sleep for ms while servicing expander polling, LEDs, button and status output.

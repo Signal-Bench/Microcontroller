@@ -25,7 +25,11 @@
  *   reconfigure if Flags[ITPOR]=1, or DesignCapacity() != CONFIG value (completion marker:
  *   subclass 82 block 0 is written LAST, so a config interrupted by power-off - after which
  *   the gauge's 240 s CFGUPDATE timeout clears ITPOR [TRM §2.4.3 p.9] - is detected and
- *   redone), or CONFIG_SBB_GAUGE_FORCE_RECONFIG.
+ *   redone), or CONFIG_SBB_GAUGE_FORCE_RECONFIG; all of these exit with SOFT_RESET.
+ *   Otherwise every block is read back and diffed against the table ("drift": the firmware's
+ *   values changed since the gauge was configured). Drift is rewritten in place and exits with
+ *   EXIT_RESIM: no new OCV measurement, so a mid-run settings change neither takes an OCV
+ *   under load nor touches learned values [TRM Table 4-2 p.18].
  */
 #include <string.h>
 
@@ -66,6 +70,7 @@ static const char *TAG = "SBB";
 #define G_SUB_BAT_INSERT       0x000CU
 #define G_SUB_SET_CFGUPDATE    0x0013U
 #define G_SUB_SOFT_RESET       0x0042U
+#define G_SUB_EXIT_RESIM       0x0044U  /* exit CFGUPDATE, no OCV, resimulate [TRM Table 4-2 p.18] */
 
 /* ---- Expected identity ---- */
 #define G_DEVICE_TYPE_EXPECTED 0x0421U  /* [TRM §4.1.2 p.19] */
@@ -74,6 +79,7 @@ static const char *TAG = "SBB";
 
 /* CONTROL_STATUS high byte bit5 = SS (sealed) [TRM Table 4-3 p.19] */
 #define G_CTRL_STATUS_SS       (1U << 13)
+/* R_a RAM (89): Cell0 R_a 0..14, I2, offsets 0..28, unit 2^-10 ohm [TRM Table 6-4 p.34] */
 
 /* ---- Timing ---- */
 #define G_TBUF_US              100      /* >= 66 us [DS 8.5.4.3 p.11] + margin */
@@ -109,6 +115,27 @@ static const char *TAG = "SBB";
 #define SC_CURR_THRESH 81U
 #define SC_STATE       82U
 #define SC_CURRENT     107U
+#define SC_RA_RAM      89U
+
+/* Qmax Cell 0 is normalised: 16384 = 100 % of Design Capacity (see the State block note). */
+#define G_QMAX_SEED_RAW (((CONFIG_SBB_GAUGE_QMAX_SEED_MAH * 16384) + (CONFIG_SBB_GAUGE_DESIGN_CAPACITY_MAH / 2)) \
+                         / CONFIG_SBB_GAUGE_DESIGN_CAPACITY_MAH)
+
+/* R_a seed, 15 grid points (point 0 = full, 14 = empty), mOhm at 25 C. Source: bq27441-G1 TRM
+ * SLUUAC9A §6.4.3.1 p.48, -G1A defaults (the same CHEM_ID 0x0128 profile: the -G1A ROM fills R_a
+ * RAM from these on reset). SLUUAS7B Table 6-4 p.34 gives the bq27411 R_a NVM/RAM with NO
+ * default (App Dep, OTP 0), so on this unprogrammed part R_a RAM starts all zero - read back as
+ * LEARN_RA 0,...,0 on 2026-10-13 - and Ra can never learn up from zero: New Ra =
+ * min(Ra_new, Ra_old x Max Res Factor / 10) [SLUUAS7B §6.5.2.1 p.40]. Scaled by
+ * CONFIG_SBB_GAUGE_RA_SEED_PCT (100 = TI as-is).
+ * Only R_a RAM (89) is written: R_a NVM (88) does not take a RAM-mode write ("DM 88/0 verify
+ * failed", board 2, 2026-10-13), and a reset reloads RAM from it - hence the post-SOFT_RESET
+ * drift pass in sbb_gauge_boot(). LEARNED: only written while zero (or on a fresh POR). */
+#define G_RA(v) ((((int32_t)(v) * CONFIG_SBB_GAUGE_RA_SEED_PCT) + 50) / 100)
+#define G_RA_SEED_LIST(X) \
+    X(0, 102) X(1, 102) X(2, 99) X(3, 107) X(4, 72) X(5, 59) X(6, 62) X(7, 63) \
+    X(8, 53) X(9, 47) X(10, 60) X(11, 70) X(12, 140) X(13, 369) X(14, 588)
+#define G_RA_RAM_FIELD(i, v) { SC_RA_RAM, (uint8_t)(2 * (i)), 2, SBB_DM_ATTR_LEARNED, G_RA(v) },
 
 #define F(sc, off, len, val)  { (uint8_t)(sc), (uint8_t)(off), (uint8_t)(len), SBB_DM_ATTR_NONE, (int32_t)(val) }
 #define FL(sc, off, len, val) { (uint8_t)(sc), (uint8_t)(off), (uint8_t)(len), SBB_DM_ATTR_LEARNED, (int32_t)(val) }
@@ -173,9 +200,17 @@ static const sbb_dm_field_t s_dm_fields[] = {
     F(SC_IT_CFG,      74, 2,   100),  /* DeltaV Max dV, mV */
     F(SC_IT_CFG,      76, 1,     2),  /* TermV Valid t, s */
     /* --- Current Thresholds (81): Table 6-3 p.33, §6.5.2.2 pp.43-45 --- */
-    F(SC_CURR_THRESH,  0, 2,   167),  /* Dsg Current Threshold, 0.1 h rate (C/16.7) */
-    F(SC_CURR_THRESH,  2, 2,   100),  /* Chg Current Threshold, 0.1 h rate (C/10) */
-    F(SC_CURR_THRESH,  4, 2,   250),  /* Quit Current, 0.1 h rate (C/25) */
+    /* Current thresholds: CHOSEN, not TI Typical (167/100/250 = C/16.7, C/10, C/25 = 72/120/48 mA
+     * at 1200 mAh). Measured 2026-10-12/13: the board draws 39-42 mA in RUN on battery, below
+     * both the Typical discharge threshold and the Typical Quit Current, so the gauge never saw a
+     * discharge (Flags[DSG]=0 for 23 h), sat in RELAX taking OCVs under load, and learned nothing;
+     * and with Quit (48 mA) above the taper current (46 mA) the charge taper fell into RELAX before
+     * primary charge termination could qualify (Flags[FC] never set). Rules [TRM §6.5.2.2 pp.43-44]:
+     * Quit < Dsg and Chg thresholds, Quit above standby; here also taper > Quit. Values via Kconfig
+     * so they can follow the idle-RUN measurement. */
+    F(SC_CURR_THRESH,  0, 2, CONFIG_SBB_GAUGE_DSG_THRESHOLD),  /* Dsg Current Threshold, 0.1 h rate */
+    F(SC_CURR_THRESH,  2, 2, CONFIG_SBB_GAUGE_CHG_THRESHOLD),  /* Chg Current Threshold, 0.1 h rate */
+    F(SC_CURR_THRESH,  4, 2, CONFIG_SBB_GAUGE_QUIT_CURRENT),   /* Quit Current, 0.1 h rate */
     F(SC_CURR_THRESH,  6, 2,    60),  /* Dsg Relax Time, s */
     F(SC_CURR_THRESH,  8, 1,    60),  /* Chg Relax Time, s */
     F(SC_CURR_THRESH,  9, 1,     1),  /* Quit Relax Time, s */
@@ -190,8 +225,12 @@ static const sbb_dm_field_t s_dm_fields[] = {
     /* Qmax Cell 0: Table 6-3 p.33 Typical = 16384; §6.5.2.3.1 p.45 says 400 mAh (TRM
      * internal conflict). 16384 = 2^14 is the normalised 100%-of-Design-Capacity value per
      * the sibling bq27441 TRM [TRM41 §6.4.2.3.1 p.42: Qmax(mAh) = QmaxCell0 x DesignCap / 2^14].
-     * LEARNED: only written on a fresh POR or while still zero. [HARDWARE-VERIFY] FCC ~ DesignCap. */
-    FL(SC_STATE,       0, 2, 16384),
+     * Confirmed on hardware 2026-10-12: with 16384 the gauge reported FCC 1194 for DesignCap 1200.
+     * CELL seed CONFIG_SBB_GAUGE_QMAX_SEED_MAH (measured ~920 mAh usable 2026-10-12/13) instead of
+     * 100 %. LEARNED: written only on a fresh POR or while zero, so a learned Qmax is never
+     * overwritten. Update Status bit 0 is NOT a usable "learned" test: it can stay 0 after a
+     * Qmax update (TI E2E), and reseeding on it reverted any learned Qmax to the seed at boot. */
+    { SC_STATE, 0, 2, SBB_DM_ATTR_LEARNED, G_QMAX_SEED_RAW },
     /* Reserve Cap-mAh: Table 6-3 p.33 "App Dep"; §6.5.2.3.3 p.45 Typical 0 (== OTP default). */
     F(SC_STATE,        3, 2,     0),
     F(SC_STATE,        5, 1,  0x81),  /* Load Select/Mode: constant-power, present avg power (Table 6-8 p.46) */
@@ -214,6 +253,8 @@ static const sbb_dm_field_t s_dm_fields[] = {
     FL(SC_STATE,      35, 2,   -50),  /* Avg I Last Run, mA (learned), block 1 */
     FL(SC_STATE,      37, 2,   -50),  /* Avg P Last Run, mW (learned) */
     FL(SC_STATE,      39, 2,     1),  /* Delta Voltage, mV (learned) */
+    /* --- R_a RAM (89): Table 6-4 p.34, 15 x I2 at offsets 0..28 --- */
+    G_RA_SEED_LIST(G_RA_RAM_FIELD)
 };
 
 /* Write order. State (82) block 0 holds Design Capacity, the completion marker -> LAST. */
@@ -225,8 +266,23 @@ static const sbb_dm_block_id_t s_dm_blocks[] = {
 #if CONFIG_SBB_GAUGE_WRITE_DEADBAND
     { SC_CURRENT, 0 },
 #endif
+    { SC_RA_RAM, 0 },
     { SC_STATE, 1 }, { SC_STATE, 0 },
 };
+
+_Static_assert(G_QMAX_SEED_RAW <= 32767, "Qmax seed exceeds the I2 range (seed > 2x design capacity)");
+/* Relax entry must not pre-empt the charge taper, and Quit must sit below both mode thresholds
+ * (all three in the same 0.1 h rate unit: a LARGER number is a SMALLER current). */
+_Static_assert(CONFIG_SBB_GAUGE_QUIT_CURRENT > CONFIG_SBB_GAUGE_TAPER_RATE,
+               "Quit Current >= taper current: the taper enters RELAX before FC can qualify");
+_Static_assert((CONFIG_SBB_GAUGE_QUIT_CURRENT > CONFIG_SBB_GAUGE_DSG_THRESHOLD) &&
+               (CONFIG_SBB_GAUGE_QUIT_CURRENT > CONFIG_SBB_GAUGE_CHG_THRESHOLD),
+               "Quit Current must be below the Dsg and Chg thresholds [TRM 6.5.2.2.3 p.44]");
+#if CONFIG_SBB_GAUGE_WRITE_DEADBAND
+/* Quit Current (0.1 mA) must stay above the 5 mA current deadband. */
+_Static_assert(((CONFIG_SBB_GAUGE_DESIGN_CAPACITY_MAH * 100) / CONFIG_SBB_GAUGE_QUIT_CURRENT) > 50,
+               "Quit Current at or below the 5 mA deadband");
+#endif
 
 /* Taper current (0.1 mA) must exceed the worst-case BQ24232 ITERM of 41.5 mA. */
 _Static_assert(((CONFIG_SBB_GAUGE_DESIGN_CAPACITY_MAH * 100) / CONFIG_SBB_GAUGE_TAPER_RATE) > 415,
@@ -406,7 +462,7 @@ static esp_err_t dm_update_block(uint8_t subclass, uint8_t block, bool fresh_por
         return err;
     }
     changed = sbb_dm_patch_block(cur, subclass, block, s_dm_fields, ARRAY_LEN(s_dm_fields),
-                                 fresh_por, &n_fields);
+                                 fresh_por, false, &n_fields);
     if ((changed < 0) || (n_fields == 0U)) {
         return ESP_ERR_INVALID_ARG; /* table bug - caught by host test too */
     }
@@ -438,7 +494,34 @@ static esp_err_t dm_update_block(uint8_t subclass, uint8_t block, bool fresh_por
     return err;
 }
 
-static esp_err_t gauge_configure(bool fresh_por)
+/* Read-only: bytes the table would change in the gauge's current data memory. Outside
+ * CFGUPDATE (reads need UNSEALED only; any read failure is returned and the caller
+ * reconfigures, so a gauge that refuses the read just gets the full write path). */
+static esp_err_t gauge_config_diff(uint32_t *bytes)
+{
+    uint8_t cur[SBB_DM_BLOCK_SIZE];
+    size_t n_fields = 0U;
+
+    *bytes = 0U;
+    for (size_t i = 0U; i < ARRAY_LEN(s_dm_blocks); i++) {
+        const esp_err_t err = dm_read_block(s_dm_blocks[i].subclass, s_dm_blocks[i].block, cur);
+        if (err != ESP_OK) {
+            return err;
+        }
+        const int changed = sbb_dm_patch_block(cur, s_dm_blocks[i].subclass, s_dm_blocks[i].block,
+                                               s_dm_fields, ARRAY_LEN(s_dm_fields), false, false,
+                                               &n_fields);
+        if (changed < 0) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        *bytes += (uint32_t)changed;
+    }
+    return ESP_OK;
+}
+
+/* exit_sub: SOFT_RESET after a POR / interrupted / forced config (initial OCV + resimulate),
+ * EXIT_RESIM for in-place drift (no OCV, resimulate). */
+static esp_err_t gauge_configure(bool fresh_por, uint16_t exit_sub)
 {
     uint16_t flags = 0U;
     uint32_t bytes = 0U;
@@ -465,15 +548,16 @@ static esp_err_t gauge_configure(bool fresh_por)
 
     /* Always leave CONFIG UPDATE mode (SOFT_RESET clears ITPOR+CFGUPMODE, resimulates)
      * [TRM §3.1 steps 12-13 p.15, §4.1.17 p.21]. On a partial write the DesignCapacity
-     * marker will not match and the next boot retries. */
-    exit_err = ctrl_cmd(G_SUB_SOFT_RESET);
+     * marker will not match (POR path) or the diff will (drift path) and the next boot retries. */
+    exit_err = ctrl_cmd(exit_sub);
     if (exit_err == ESP_OK) {
         exit_err = wait_flags(SBB_GAUGE_FLAG_CFGUPMODE, false, G_CFGMODE_TIMEOUT_MS, &flags);
     }
     if (exit_err != ESP_OK) {
         ESP_LOGE(TAG, "gauge did not leave CFGUPDATE (%s, flags=0x%04X)", esp_err_to_name(exit_err), flags);
     }
-    ESP_LOGI(TAG, "gauge config: %lu DM bytes changed, flags=0x%04X", (unsigned long)bytes, flags);
+    ESP_LOGI(TAG, "gauge config: %lu DM bytes changed, exit=0x%04X, flags=0x%04X", (unsigned long)bytes,
+             exit_sub, flags);
     return (err != ESP_OK) ? err : exit_err;
 }
 
@@ -495,6 +579,7 @@ void sbb_gauge_boot(sbb_gauge_boot_t *out)
     }
     memset(out, 0, sizeof(*out));
     out->cfg = SBB_GAUGE_CFG_FAILED;
+    out->why = "none";
 
     if (s_dev == NULL) {
         err = sbb_i2c_add_device(G_ADDR, &s_dev);
@@ -568,18 +653,46 @@ void sbb_gauge_boot(sbb_gauge_boot_t *out)
 #else
     const bool force = false;
 #endif
-    ESP_LOGI(TAG, "gauge flags=0x%04X ctrl_status=0x%04X dcap=%u -> itpor=%d marker_ok=%d force=%d",
-             flags, ctrl_status, dcap, (int)fresh_por, (int)marker_ok, (int)force);
+    const bool full_cfg = fresh_por || !marker_ok || force;
+    uint32_t drift = 0U;
 
-    if (fresh_por || !marker_ok || force) {
+    out->why = fresh_por ? "por" : (!marker_ok ? "marker" : (force ? "force" : "none"));
+    if (!full_cfg) {
+        const esp_err_t derr = gauge_config_diff(&drift);
+        if (derr != ESP_OK) {
+            ESP_LOGW(TAG, "gauge DM diff failed (%s) - rewriting", esp_err_to_name(derr));
+            drift = 1U;
+        }
+        if (drift != 0U) {
+            out->why = "drift";
+        }
+    }
+    ESP_LOGI(TAG, "gauge flags=0x%04X ctrl_status=0x%04X dcap=%u -> itpor=%d marker_ok=%d force=%d "
+             "drift=%lu", flags, ctrl_status, dcap, (int)fresh_por, (int)marker_ok,
+             (int)force, (unsigned long)drift);
+
+    if (full_cfg || (drift != 0U)) {
         if ((ctrl_status & G_CTRL_STATUS_SS) != 0U) {
             /* Default after POR is UNSEALED [TRM §6.1.2 p.29]; we never seal. Do not guess keys. */
             ESP_LOGE(TAG, "gauge is SEALED - cannot configure");
             err = ESP_ERR_INVALID_STATE;
         } else {
             err = ESP_FAIL;
+            const uint16_t exit_sub = full_cfg ? G_SUB_SOFT_RESET : G_SUB_EXIT_RESIM;
             for (uint32_t a = 0U; (a < G_CFG_ATTEMPTS) && (err != ESP_OK); a++) {
-                err = gauge_configure(fresh_por);
+                err = gauge_configure(fresh_por, exit_sub);
+            }
+            /* SOFT_RESET reloads R_a RAM from the (unprogrammed, zero) R_a NVM, so a full
+             * configuration is followed by one in-place pass that re-seeds what the reset
+             * cleared (only zeroed LEARNED fields are written, so a learned Qmax is kept). */
+            if ((err == ESP_OK) && full_cfg) {
+                uint32_t again = 0U;
+                err = gauge_config_diff(&again);
+                if ((err == ESP_OK) && (again != 0U)) {
+                    ESP_LOGI(TAG, "gauge: %lu bytes reset by SOFT_RESET - reseeding in place",
+                             (unsigned long)again);
+                    err = gauge_configure(false, G_SUB_EXIT_RESIM);
+                }
             }
         }
         out->cfg = (err == ESP_OK) ? SBB_GAUGE_CFG_WRITTEN : SBB_GAUGE_CFG_FAILED;
@@ -654,4 +767,33 @@ esp_err_t sbb_gauge_poll(sbb_gauge_data_t *out)
     out->soh_status      = b[0x21U - G_CMD_TEMPERATURE];  /* SOH status */
 #undef W
     return ESP_OK;
+}
+
+esp_err_t sbb_gauge_learn_read(sbb_gauge_learn_t *out)
+{
+    uint8_t blk[SBB_DM_BLOCK_SIZE];
+    esp_err_t err;
+
+    if (out == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    memset(out, 0, sizeof(*out));
+    if (s_dev == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    err = ctrl_read(G_SUB_CONTROL_STATUS, &out->ctrl_status);
+    if (err == ESP_OK) {
+        err = dm_read_block(SC_STATE, 0, blk);       /* Qmax Cell 0 @0 (I2), Update Status @2 */
+    }
+    if (err == ESP_OK) {
+        out->qmax_raw = (int16_t)sbb_dm_get(blk, 0U, 2U, true);
+        out->update_status = blk[2];
+        err = dm_read_block(SC_RA_RAM, 0, blk);
+    }
+    if (err == ESP_OK) {
+        for (uint32_t i = 0U; i < SBB_GAUGE_RA_POINTS; i++) {
+            out->ra[i] = (int16_t)sbb_dm_get(blk, (uint8_t)(2U * i), 2U, true);
+        }
+    }
+    return err;
 }

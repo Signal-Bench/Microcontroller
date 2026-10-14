@@ -33,7 +33,7 @@ int32_t sbb_dm_get(const uint8_t blk[SBB_DM_BLOCK_SIZE], uint8_t offset_in_subcl
 
 int sbb_dm_patch_block(uint8_t blk[SBB_DM_BLOCK_SIZE], uint8_t subclass, uint8_t block,
                        const sbb_dm_field_t *fields, size_t n_fields, bool fresh_por,
-                       size_t *n_fields_out)
+                       bool qmax_unlearned, size_t *n_fields_out)
 {
     int changed = 0;
     size_t n_in_block = 0U;
@@ -60,9 +60,11 @@ int sbb_dm_patch_block(uint8_t blk[SBB_DM_BLOCK_SIZE], uint8_t subclass, uint8_t
             if (first_blk != last_blk) {
                 return -1;
             }
-            /* Never overwrite a value the gauge has learned. */
+            /* Never overwrite a value the gauge has learned. A QMAX field counts as learned
+             * only once Update Status bit 0 is set. */
             const int32_t cur = sbb_dm_get(blk, f->offset, f->len, false);
-            if ((!fresh_por) && (cur != 0)) {
+            const bool reseed = ((f->attr & SBB_DM_ATTR_QMAX) != 0U) && qmax_unlearned;
+            if ((!fresh_por) && (cur != 0) && (!reseed)) {
                 continue;
             }
         }
