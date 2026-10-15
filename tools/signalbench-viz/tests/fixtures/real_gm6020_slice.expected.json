@@ -1,0 +1,60 @@
+{
+ "source": "runs/run_20261011_160710_live can.csv+battery.csv, elapsed 81.0-82.5 and 208.5-211.5 s",
+ "can_rows": 4508,
+ "per_id": {
+  "01F": 12,
+  "00F": 2,
+  "206": 2996,
+  "1FF": 1498
+ },
+ "err_counts": {
+  "stuff": 14,
+  "none": 4494
+ },
+ "battery_rows": 1,
+ "first_row": {
+  "host_time": "2026-10-11T16:08:31.738-05:00",
+  "elapsed_s": "81.41",
+  "sb_seq": "0",
+  "sb_flags": "0x00",
+  "id_hex": "01F",
+  "ext": "0",
+  "rtr": "0",
+  "dlc": "0",
+  "data_hex": "",
+  "fpga_flags": "0x01",
+  "ack_ok": "0",
+  "crc_ok": "0",
+  "overload": "0",
+  "err": "1",
+  "err_name": "stuff",
+  "rec_dropped": "0",
+  "link_dropped": "0",
+  "fpga_ts_bits": "276509853",
+  "ts_unwrapped": "276509853",
+  "sb_overflow": ""
+ },
+ "ref_row": {
+  "host_time": "2026-10-11T16:10:41.101-05:00",
+  "elapsed_s": "210.773",
+  "sb_seq": "19055",
+  "sb_flags": "0x00",
+  "id_hex": "206",
+  "ext": "0",
+  "rtr": "0",
+  "dlc": "8",
+  "data_hex": "0B D5 00 10 00 88 17 00",
+  "fpga_flags": "0x18",
+  "ack_ok": "1",
+  "crc_ok": "1",
+  "overload": "0",
+  "err": "0",
+  "err_name": "none",
+  "rec_dropped": "0",
+  "link_dropped": "0",
+  "fpga_ts_bits": "405934597",
+  "ts_unwrapped": "405934597",
+  "sb_overflow": ""
+ },
+ "data_hex_sha": "a78298f247f35774a26a04f645cbcf93a812b1a9652ca0a01a057fcfc00ebd81"
+}

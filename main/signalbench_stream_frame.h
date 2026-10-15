@@ -6,9 +6,10 @@
 
 #include "signalbench_stream_iface.h"
 #include "signalbench_stream_types.h"
+#include "signalbench_wire_format.h"
 
-#define SB_STREAM_MAX_PAYLOAD 244
-#define SB_STREAM_FRAME_HDR_LEN 8
+#define SB_STREAM_MAX_PAYLOAD SB_WIRE_MAX_FRAME_LEN
+#define SB_STREAM_FRAME_HDR_LEN SB_WIRE_HEADER_LEN
 
 #define SB_STREAM_FLAG_OVERFLOW (1u << 0)
 #define SB_STREAM_FLAG_DROPPED  (1u << 1)
@@ -43,7 +44,6 @@ typedef struct {
     uint16_t seq;
     uint8_t flags;
     sb_bus_type_t bus_type;
-    bool has_transport_tlv;
     uint8_t user_tlv_count;
 } sb_frame_ctx_t;
 

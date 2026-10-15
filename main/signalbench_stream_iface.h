@@ -7,9 +7,14 @@
 typedef bool (*sb_stream_tx_fn)(const uint8_t *data, size_t len);
 typedef bool (*sb_stream_ready_fn)(void);
 
+// Largest frame tx() accepts right now (ATT MTU - 3, capped). Optional: NULL
+// means SB_STREAM_MAX_PAYLOAD. Only the FPGA CAN-record path packs to it.
+typedef size_t (*sb_stream_max_len_fn)(void);
+
 typedef struct {
     sb_stream_tx_fn tx;
     sb_stream_ready_fn is_ready;
+    sb_stream_max_len_fn max_len;
 } sb_stream_output_t;
 
 typedef struct {

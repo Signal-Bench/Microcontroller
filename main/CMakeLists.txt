@@ -1,6 +1,9 @@
 idf_component_register(
     SRCS
         "fpga_spi_live/signalbench_fpga_spi_live.c"
+        "fpga_spi_live/signalbench_fpga_spi_frame.c"
+        "fpga_spi_live/signalbench_fpga_link.c"
+        "fpga_spi_live/signalbench_link_records.c"
         "signalbench_stream_frame.c"
         "signalbench_stream_uart.c"
         "signalbench_stream_can.c"
@@ -10,5 +13,5 @@ idf_component_register(
         "signalbench_stream_manager.c"
         "main.c"
     INCLUDE_DIRS "." "fpga_spi_live"
-    PRIV_REQUIRES bt nvs_flash esp_driver_gpio esp_driver_spi hal
+    PRIV_REQUIRES bt nvs_flash esp_driver_gpio esp_driver_spi hal signalbench_board
 )

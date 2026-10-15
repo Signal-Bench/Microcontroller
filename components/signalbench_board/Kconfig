@@ -1,0 +1,175 @@
+menu "SignalBench board (Charles)"
+
+    config SBB_STATUS_PERIOD_MS
+        int "Console status line period (ms)"
+        range 500 60000
+        default 2000
+        help
+            Period of the "SBB t=... VBAT=..." status line.
+
+    config SBB_GAUGE_POLL_MS
+        int "Fuel gauge poll period (ms)"
+        range 1000 10000
+        default 2000
+        help
+            One 32-byte incremental read per period. The BQ27411 must not see more
+            than two standard commands per second (SLUSBN7D 8.5.4.3).
+
+    config SBB_GAUGE_RETRY_MS
+        int "Fuel gauge re-detect period while absent (ms)"
+        range 2000 60000
+        default 5000
+        help
+            The gauge is powered from the cell (J2): with no cell fitted it NACKs.
+            While absent, detection (and the ITPOR config download) is retried at
+            this period.
+
+    config SBB_LED_SWAP
+        bool "Swap LED expander bits (LED_G on P1, LED_A on P0)"
+        default n
+        help
+            Default: P0 = LED_G (button ring, power/run), P1 = LED_A (charge). Enable if the
+            physical LEDs on J6 turn out to be the other way round.
+
+    config SBB_POWEROFF_ON_SHORT_PRESS
+        bool "Short power-button press turns the board off"
+        default y
+        help
+            Short press while running: blink LED_G 3x, then
+            - USB absent: drive LTC2954 KILL (GPIO14) low -> power off.
+            - USB present: enter CHGDISP ("looks off": ring dark, amber shows
+              charge state). Q8 holds the rail up while USB5V is present, so a
+              real power-off is impossible; KILL is not asserted, so the next
+              press still reaches PB_INT and wakes the board.
+            A ~3.1 s hold always forces power off in hardware (battery only).
+
+    config SBB_CHGDISP_POWEROFF_ON_USB_OUT
+        bool "Power off when USB is removed while looking off (CHGDISP)"
+        depends on SBB_POWEROFF_ON_SHORT_PRESS
+        default y
+        help
+            The board was looking off because USB held the rail up; removing USB
+            completes the power-off (KILL low, no second blink).
+
+    config SBB_GAUGE_FORCE_RECONFIG
+        bool "Force BQ27411 data-memory reconfiguration on every boot"
+        default n
+        help
+            Normally the gauge gets a full configuration (SOFT_RESET exit) only after a
+            gauge POR (Flags ITPOR=1) or when DesignCapacity() does not match; any other
+            difference from the table is rewritten in place (EXIT_RESIM, no OCV). Learned
+            values (Avg I/P Last Run, Delta Voltage) are never overwritten unless still
+            zero (Qmax included).
+
+    config SBB_GAUGE_DESIGN_CAPACITY_MAH
+        int "Cell design capacity (mAh)"
+        range 100 8000
+        default 1200
+        help
+            PKCELL LP503562 1200 mAh (Charles).
+
+    config SBB_GAUGE_DESIGN_ENERGY_MWH
+        int "Cell design energy (mWh)"
+        range 370 32767
+        default 4440
+        help
+            1200 mAh x 3.7 V nominal (Charles).
+
+    config SBB_GAUGE_TERMINATE_VOLTAGE_MV
+        int "Gauge terminate voltage (mV)"
+        range 2800 3700
+        default 3000
+        help
+            Range limits per SLUUAS7B Table 6-3 p.33.
+
+    config SBB_GAUGE_TAPER_RATE
+        int "Gauge Taper Rate (0.1 h rate units)"
+        range 1 2000
+        default 260
+        help
+            Taper current = DesignCapacity / (0.1 h x TaperRate). 260 -> 46 mA for
+            1200 mAh, above the BQ24232 worst-case termination current (41.5 mA)
+            so Flags[FC] sets at charge termination. A build-time check enforces
+            > 41.5 mA.
+
+    config SBB_GAUGE_QMAX_SEED_MAH
+        int "Qmax seed for an unlearned gauge (mAh)"
+        range 100 16000
+        default 950
+        help
+            Written as Qmax Cell 0 (normalised to Design Capacity) on a gauge POR or
+            while Qmax reads zero. Never overwrites a learned Qmax. 950: board 2 delivered 905 mAh to SOCF and took 921 mAh to
+            terminate (2026-10-12/13); OCV-to-OCV capacity is a little larger.
+
+    config SBB_GAUGE_RA_SEED_PCT
+        int "R_a table seed scale (% of TI -G1A defaults)"
+        range 10 1000
+        default 100
+        help
+            R_a RAM is seeded (while zero) with TI's -G1A table
+            (102,102,99,107,72,59,62,63,53,47,60,70,140,369,588 mOhm, SLUUAC9A p.48)
+            times this percentage. The bq27411 OTP has no R_a default, and Ra cannot
+            learn up from zero. Board 2 measured ~0.20 ohm at full charge (one point,
+            +/-0.04) vs TI's 0.102: 200 would match that point.
+
+    config SBB_GAUGE_DSG_THRESHOLD
+        int "Gauge Dsg Current Threshold (0.1 h rate units)"
+        range 1 2000
+        default 600
+        help
+            Discharge detected above DesignCapacity / (0.1 h x value): 600 -> 20 mA at
+            1200 mAh. Must be below the lowest on-battery RUN draw (39-42 mA measured
+            streaming; idle RUN not yet measured). TI Typical 167 (72 mA) never saw this
+            board discharge.
+
+    config SBB_GAUGE_CHG_THRESHOLD
+        int "Gauge Chg Current Threshold (0.1 h rate units)"
+        range 1 2000
+        default 600
+        help
+            Charge detected above DesignCapacity / (0.1 h x value): 600 -> 20 mA.
+
+    config SBB_GAUGE_QUIT_CURRENT
+        int "Gauge Quit Current (0.1 h rate units)"
+        range 1 1000
+        default 1000
+        help
+            Relaxation below DesignCapacity / (0.1 h x value): 1000 -> 12 mA. Must be
+            below the Dsg/Chg thresholds and the taper current, and above the 5 mA
+            deadband and the off-state draw (microamps). 1000 is the TRM maximum.
+
+    config SBB_GAUGE_LEARN_DUMP_S
+        int "Console LEARN dump period (s, 0 = off)"
+        range 0 86400
+        default 300
+        help
+            At gauge boot and every period: SBB EVT LEARN (Update Status, Qmax,
+            CONTROL_STATUS learning bits) and SBB EVT LEARN_RA (R_a RAM table).
+            Each dump blocks the board task ~1-2 s (gauge command pacing).
+
+    config SBB_GAUGE_WRITE_DEADBAND
+        bool "Write TI Typical current Deadband (5 mA, subclass 107)"
+        default y
+        help
+            OTP default is 0 mA; TI Typical is 5 mA (SLUUAS7B Table 6-5 p.34).
+            Not in the original subclass list - disable to leave it at 0.
+
+    config SBB_BATT_REPORT_PERIOD_MS
+        int "Battery report period to the application transport (ms)"
+        range 1000 60000
+        default 5000
+        help
+            Period of the battery report handed to the sink registered with
+            sbb_set_report_sink(), when a test application registers a send hook.
+            Production data streaming has no standalone battery-report sink.
+
+    config SBB_TASK_STACK_SIZE
+        int "sbb_task stack size (bytes)"
+        range 3072 16384
+        default 4096
+
+    config SBB_STACK_DEBUG
+        bool "Log sbb_task stack high-water mark every 60 s"
+        default n
+
+endmenu

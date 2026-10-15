@@ -44,12 +44,83 @@ menu "SignalBench FPGA SPI Live Bring-up"
     config SIGNALBENCH_FPGA_SPI_CLOCK_HZ
         int "FPGA SPI clock frequency"
         depends on SIGNALBENCH_SPI_LIVE_FPGA
-        range 100000 10000000
+        range 100000 3000000
         default 2000000
         help
-            Defaults to 2 MHz for margin through the iCE40 hard-SPI block and
-            its general-fabric pin routing. Raise this only after validating
-            the link on the target board.
+            The FPGA SPI slave (spi_frame_stream) oversamples SCK at 24 MHz
+            and supports up to 3 MHz. 1 Mbps of payload needs at least about
+            1.1 MHz; 2 MHz gives about 2x headroom. Every frame is CRC-checked
+            and resent until acknowledged, so a clock that is too fast shows
+            up as bad_crc in the stats line, not as lost data.
+
+    config SIGNALBENCH_FPGA_CORE_CLOCK_HZ
+        int "FPGA logic core clock (Hz) - sets the SCK ceiling"
+        depends on SIGNALBENCH_SPI_LIVE_FPGA
+        range 6000000 48000000
+        default 24000000
+        help
+            Core clock of the FPGA's logic SPI slave. It samples SCK, CS and
+            MOSI through 2-flop synchronizers, so the build enforces
+            SIGNALBENCH_FPGA_SPI_CLOCK_HZ <= core / 8 (24 MHz -> 3 MHz, as
+            spi_frame_stream/README.md states). The SignalBench board's
+            oscillator is 12 MHz; a gateware running from it without a PLL
+            needs 12000000 here (SCK <= 1.5 MHz).
+
+    choice SIGNALBENCH_FPGA_PAYLOAD
+        prompt "FPGA link payload format"
+        depends on SIGNALBENCH_SPI_LIVE_FPGA
+        default SIGNALBENCH_FPGA_PAYLOAD_RAW
+        help
+            What the u16 samples of the framed FPGA link carry.
+
+        config SIGNALBENCH_FPGA_PAYLOAD_RAW
+            bool "Raw samples, forwarded as SPI Data TLVs (spi_frame_stream test counter)"
+
+        config SIGNALBENCH_FPGA_PAYLOAD_RECORDS
+            bool "Sniffer records (CAN 20 B + UART 8 B + counter 12 B), decoded into CAN / UART / DIO TLVs"
+            help
+                validation/battery_can_chain/CONTRACT.md sections 1, 2, 4, 5, 7.
+                Edge-counter records (0xE7 ... 0x7E, P1.10) become TLV 0x33 in
+                Transport 0x02 (DIO) SB frames.
+                CAN records (0xAA ... 0x55) become record groups in Transport
+                0x03 SB frames; UART records (0xC5 ... 0x5A) become run groups
+                in Transport 0x04 SB frames; as many groups per BLE packet as
+                the MTU allows. Alignment is length-by-marker; misaligned data
+                is resynchronised. FPGA buffer drops are reported in an
+                Overflow TLV. The test-counter check is forced off.
+    endchoice
+
+    config SIGNALBENCH_FPGA_UART0_BAUD
+        int "UART channel 0 baud (RS-232 RX_IN, P1.7) - must match FPGA UART0_BAUD"
+        depends on SIGNALBENCH_FPGA_PAYLOAD_RECORDS
+        range 300 1000000
+        default 9600
+        help
+            Sent as TLV 0x50 in every channel-0 run group and used for the
+            run-break gap rule (> 10 idle byte times). The FPGA decodes at its
+            own build-time baud; this value only labels and splits the data.
+
+    config SIGNALBENCH_FPGA_UART1_BAUD
+        int "UART channel 1 baud (RS-232 TX_IN, P1.8) - must match FPGA UART1_BAUD"
+        depends on SIGNALBENCH_FPGA_PAYLOAD_RECORDS
+        range 300 1000000
+        default 9600
+
+    config SIGNALBENCH_FPGA_UART2_BAUD
+        int "UART channel 2 baud (RS-485, P1.3/P1.4) - must match FPGA UART2_BAUD"
+        depends on SIGNALBENCH_FPGA_PAYLOAD_RECORDS
+        range 300 1000000
+        default 9600
+
+    config SIGNALBENCH_FPGA_UART3_BAUD
+        int "UART channel 3 baud (Probe UART, P1.9) - must match FPGA UART3_BAUD"
+        depends on SIGNALBENCH_FPGA_PAYLOAD_RECORDS
+        range 300 1000000
+        default 115200
+        help
+            Probe UART, P1.9 (PROBE1 -> U19 -> FPGA pin 32), CONTRACT.md 7.1.
+            Must match the FPGA build's UART3_BAUD. Sent as TLV 0x50 in every
+            channel-3 run group (0x52 = 3) and used for the run-break gap rule.
 
     choice SIGNALBENCH_FPGA_SPI_PIN_PROFILE
         prompt "FPGA SPI pin profile"
@@ -112,19 +183,32 @@ menu "SignalBench FPGA SPI Live Bring-up"
         range 1 1000
         default 10
         help
-            A 10 ms period clocks 6.4 kB/s with 64-byte reads, leaving
-            headroom above the 3 kB/s FPGA test source. Empty FIFO clocks may
-            return FF; raw streaming provides no valid-byte count.
+            Time between reads while the FPGA has little buffered. When a
+            frame comes back full the reader reads again immediately, so this
+            only sets the latency floor, not the throughput ceiling. At 10 ms
+            and 1 Mbps each read carries about 1250 bytes.
 
     config SIGNALBENCH_FPGA_SPI_READ_BYTES
         int "Bytes clocked per FPGA SPI read"
         depends on SIGNALBENCH_SPI_LIVE_FPGA
-        range 4 64
-        default 64
+        range 32 4096
+        default 2048
         help
-            The live reader uses SPI_DMA_DISABLED, which limits ESP32-H2 SPI
-            master transactions to 64 bytes. Every received byte is preserved
-            in the SPI Data TLV; there is no FPGA packet header to remove.
+            Length of each SPI transfer, one FPGA frame per transfer. The
+            reader uses DMA, so transfers above 64 bytes are fine. Must be a
+            multiple of 4 (DMA buffer length). Each frame costs 24 bytes of
+            header and CRC: 2048 gives a 1.98 Mbps ceiling at 2 MHz SCK.
+
+    config SIGNALBENCH_FPGA_SPI_CHECK_COUNTER
+        bool "Check the FPGA test counter"
+        depends on SIGNALBENCH_SPI_LIVE_FPGA
+        default y
+        help
+            spi_frame_stream's fake sensor sends an incrementing 16-bit
+            counter. With this on, the reader checks every sample and counts
+            any gap the FPGA did not report as a buffer-full drop as
+            "unexplained" in the stats line. That number must stay 0.
+            Turn this off when the FPGA sends real data.
 
     choice SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT
         prompt "FPGA SPI console output"
