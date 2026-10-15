@@ -25,6 +25,7 @@
 #include "fpga_spi_live/signalbench_link_records.h"
 #include "fpga_spi_live/signalbench_fpga_spi_live.h"
 #include "signalbench_wire_format.h"
+#include "signalbench_ble_control.h"   // BLE control channel (docs/BLE_CONTROL_PROTOCOL.md)
 
 #ifndef CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX
 #define CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX 0
@@ -66,6 +67,16 @@ static const uint8_t BENCHTOP_CHAR_UUID[16] = {
     0x5A, 0xD1, 0x2B, 0x9F, 0x7C, 0x42, 0x4A, 0x3D,
     0xB5, 0x1E, 0x88, 0x5F, 0x11, 0x00, 0x00, 0x00
 };
+// BLE control channel (docs/BLE_CONTROL_PROTOCOL.md): Command 0x0012 (phone -> board)
+// and Reply 0x0013 (board -> phone), same 128-bit base as the data characteristic.
+static const uint8_t BENCHTOP_CMD_CHAR_UUID[16] = {
+    0x5A, 0xD1, 0x2B, 0x9F, 0x7C, 0x42, 0x4A, 0x3D,
+    0xB5, 0x1E, 0x88, 0x5F, 0x12, 0x00, 0x00, 0x00
+};
+static const uint8_t BENCHTOP_REPLY_CHAR_UUID[16] = {
+    0x5A, 0xD1, 0x2B, 0x9F, 0x7C, 0x42, 0x4A, 0x3D,
+    0xB5, 0x1E, 0x88, 0x5F, 0x13, 0x00, 0x00, 0x00
+};
 
 static esp_ble_adv_params_t adv_params = {
     .adv_int_min = 0x20,  // 20ms
@@ -93,6 +104,12 @@ enum {
     IDX_CHAR_DECL,
     IDX_CHAR_VAL,
     IDX_CHAR_CFG,
+    // BLE control channel, appended so the data characteristic keeps its handles.
+    IDX_CMD_DECL,
+    IDX_CMD_VAL,
+    IDX_REPLY_DECL,
+    IDX_REPLY_VAL,
+    IDX_REPLY_CFG,
     IDX_NB,
 };
 
@@ -102,6 +119,8 @@ static uint16_t conn_id_for_notify = 0;
 static bool is_connected = false;
 static bool notify_enabled = false;
 static bool notify_congested = false;
+// Reply (0x0013) CCCD state. Written in the BT task, read by ble_ctl_task.
+static volatile bool reply_notify_enabled = false;
 static bool adv_data_configured = false;
 static uint8_t adv_config_done = 0;
 static uint16_t gatt_mtu = 23;
@@ -118,6 +137,9 @@ static const uint16_t character_declaration_uuid = ESP_GATT_UUID_CHAR_DECLARE;
 static const uint16_t character_client_config_uuid = ESP_GATT_UUID_CHAR_CLIENT_CONFIG;
 static const uint8_t char_prop_read_notify = ESP_GATT_CHAR_PROP_BIT_READ | ESP_GATT_CHAR_PROP_BIT_NOTIFY;
 static const uint8_t cccd_default[2] = {0x00, 0x00};
+static const uint8_t char_prop_write_write_nr = ESP_GATT_CHAR_PROP_BIT_WRITE | ESP_GATT_CHAR_PROP_BIT_WRITE_NR;
+static const uint8_t reply_cccd_default[2] = {0x00, 0x00};
+#define CONTROL_ATTR_MAX_LEN 20   // protocol v1: one write / reply fits a 23-byte ATT MTU
 
 static const esp_gatts_attr_db_t gatt_db[IDX_NB] = {
     [IDX_SVC] = {
@@ -142,6 +164,38 @@ static const esp_gatts_attr_db_t gatt_db[IDX_NB] = {
         {ESP_GATT_AUTO_RSP},
         {ESP_UUID_LEN_16, (uint8_t *)&character_client_config_uuid, ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE,
          sizeof(cccd_default), sizeof(cccd_default), (uint8_t *)cccd_default}
+    },
+
+    // BLE control channel: Command (Write, Write Without Response)
+    [IDX_CMD_DECL] = {
+        {ESP_GATT_AUTO_RSP},
+        {ESP_UUID_LEN_16, (uint8_t *)&character_declaration_uuid, ESP_GATT_PERM_READ,
+         sizeof(uint8_t), sizeof(uint8_t), (uint8_t *)&char_prop_write_write_nr}
+    },
+
+    [IDX_CMD_VAL] = {
+        {ESP_GATT_AUTO_RSP},
+        {ESP_UUID_LEN_128, (uint8_t *)BENCHTOP_CMD_CHAR_UUID, ESP_GATT_PERM_WRITE,
+         CONTROL_ATTR_MAX_LEN, 0, NULL}
+    },
+
+    // BLE control channel: Reply (Read, Notify) + CCCD
+    [IDX_REPLY_DECL] = {
+        {ESP_GATT_AUTO_RSP},
+        {ESP_UUID_LEN_16, (uint8_t *)&character_declaration_uuid, ESP_GATT_PERM_READ,
+         sizeof(uint8_t), sizeof(uint8_t), (uint8_t *)&char_prop_read_notify}
+    },
+
+    [IDX_REPLY_VAL] = {
+        {ESP_GATT_AUTO_RSP},
+        {ESP_UUID_LEN_128, (uint8_t *)BENCHTOP_REPLY_CHAR_UUID, ESP_GATT_PERM_READ,
+         CONTROL_ATTR_MAX_LEN, 0, NULL}
+    },
+
+    [IDX_REPLY_CFG] = {
+        {ESP_GATT_AUTO_RSP},
+        {ESP_UUID_LEN_16, (uint8_t *)&character_client_config_uuid, ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE,
+         sizeof(reply_cccd_default), sizeof(reply_cccd_default), (uint8_t *)reply_cccd_default}
     },
 };
 
@@ -212,6 +266,12 @@ bool sb_ble_send_data_stream(const uint8_t *data, size_t len)
     if (!sb_ble_stream_ready() || notify_congested) {
         return false;
     }
+    // BLE control SET_MODE filter (sniffer-records build only; always passes in the raw
+    // build). A filtered packet returns true so its producer treats it as delivered and
+    // moves on; returning false would make it retry the same packet forever.
+    if (!sb_ble_control_forward_allowed(data, len)) {
+        return true;
+    }
 
     max_payload = (gatt_mtu > 3) ? (gatt_mtu - 3) : 20;
     if (max_payload > DATA_CHUNK_SIZE) {
@@ -253,6 +313,36 @@ bool sb_ble_send_data_stream(const uint8_t *data, size_t len)
         return false;
     }
     return true;
+}
+
+// BLE control channel hooks (signalbench_ble_control.c, ble_ctl_task context).
+static void sb_ble_control_wire_status(sb_wire_status_t *out)
+{
+    *out = sb_current_wire_status();
+}
+
+static esp_err_t sb_ble_send_control_reply(const uint8_t *data, size_t len)
+{
+    uint8_t reply[CONTROL_ATTR_MAX_LEN];
+    const uint16_t handle = gatt_handle_table[IDX_REPLY_VAL];
+
+    if (data == NULL || len == 0 || len > sizeof(reply) || handle == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    memcpy(reply, data, len);
+    // Keep the last reply as the characteristic value, so a plain Read also returns it.
+    (void)esp_ble_gatts_set_attr_value(handle, (uint16_t)len, reply);
+    if (!is_connected || !reply_notify_enabled || gatt_if_for_notify == ESP_GATT_IF_NONE) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    // No sendable-packets gate here (unlike the data path): in the records build the
+    // priority-5 FPGA task takes every freed L2CAP slot first, so a priority-2 sender that
+    // waits for sendable > 0 can starve and lose e.g. the POWER_OFF ack. Replies are
+    // serialized (at most one <= 14-byte reply in flight), so queueing one in the BTC is safe.
+    // need_confirm = false: a notification, like the data characteristic.
+    const esp_err_t err = esp_ble_gatts_send_indicate(gatt_if_for_notify, conn_id_for_notify, handle,
+                                                      (uint16_t)len, reply, false);
+    return (err == ESP_OK) ? ESP_OK : ESP_ERR_NO_MEM;   // refused now (e.g. congested): retried
 }
 
 // Quiesce data streaming when the board is about to power off.
@@ -390,6 +480,16 @@ static void app_main_original_backup(void)
         .resume = sb_ble_resume_after_shutdown,
     };
     sbb_set_report_sink(&power_hooks);
+
+    // BLE control channel: command queue + ble_ctl_task (static memory).
+    const sb_ble_control_io_t control_io = {
+        .send_reply = sb_ble_send_control_reply,
+        .get_wire_status = sb_ble_control_wire_status,
+    };
+    ret = sb_ble_control_init(&control_io);
+    if (ret != ESP_OK) {
+        ESP_LOGE(CONN_TAG, "BLE control channel init failed: %s", esp_err_to_name(ret));
+    }
 }
 
 void app_main(void)
@@ -487,6 +587,8 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
         gatt_mtu = 23;
         conn_id_for_notify = param->connect.conn_id;
         gatt_if_for_notify = gatts_if;
+        reply_notify_enabled = false;
+        sb_ble_control_on_connect();   // SET_MODE filter back to 0xFF (all)
         esp_ble_gap_update_conn_params(&conn_params);
         if (esp_ble_gap_set_pkt_data_len(param->connect.remote_bda, BLE_DLE_TX_OCTETS) != ESP_OK) {
             ESP_LOGW(CONN_TAG, "data length extension request failed");
@@ -504,6 +606,13 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
             uint16_t cccd = param->write.value[1] << 8 | param->write.value[0];
             notify_enabled = (cccd == 0x0001);
             ESP_LOGI(CONN_TAG, "Notify %s", notify_enabled ? "enabled" : "disabled");
+        } else if (param->write.handle == gatt_handle_table[IDX_CMD_VAL] && !param->write.is_prep) {
+            // BLE control command: copied into a queue, executed by ble_ctl_task.
+            sb_ble_control_on_write(param->write.value, param->write.len);
+        } else if (param->write.handle == gatt_handle_table[IDX_REPLY_CFG] && param->write.len == 2) {
+            uint16_t cccd = param->write.value[1] << 8 | param->write.value[0];
+            reply_notify_enabled = (cccd == 0x0001);
+            ESP_LOGI(CONN_TAG, "Control reply notify %s", reply_notify_enabled ? "enabled" : "disabled");
         }
         break;
     case ESP_GATTS_DISCONNECT_EVT:
@@ -514,6 +623,8 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
         notify_congested = false;
         gatt_mtu = 23;
         gatt_if_for_notify = ESP_GATT_IF_NONE;
+        reply_notify_enabled = false;
+        sb_ble_control_on_disconnect();
         start_advertising_if_ready();
         break;
     default:

@@ -66,6 +66,12 @@ this component leaves it unchanged.
     * RUN, USB present → `POWEROFF`, ring blinks 3 times, then `CHGDISP`. KILL is not asserted,
       so the LTC2954 stays on and the next tap still produces PB_INT.
     * Presses during the blink or the kill wait are discarded.
+  * **Remote (BLE `POWER_OFF`, `sbb_request_power_off()`):** `BTN REMOTE_OFF`, then exactly
+    the RUN-mode tap path above, whatever `CONFIG_SBB_POWEROFF_ON_SHORT_PRESS` says. In
+    CHGDISP it does nothing. It is picked up by `sbb_task` from its top-level loop (within 50 ms,
+    or after a running gauge sequence finishes, never in the middle of one). A request while
+    one is pending or running, or while any power-off path (tap, hold, SOCF, USB-out) is in
+    progress, gets `ESP_ERR_NOT_FINISHED`.
   * **Hold (still pressed at 2 s), RUN:** `HOLD_OFF`, ring off immediately, no blink. USB
     present → `CHGDISP`; battery → KILL. In CHGDISP a hold does nothing.
   * **CHGDISP, USB unplugged:** `POWEROFF` and KILL (after the same 1 s confirmation), no
@@ -153,6 +159,8 @@ SBB EVT LEARN upd=0x<HH> qmax=<raw> qmax_mah=<mAh> ctrl=0x<HHHH> qmax_up=<0|1> r
 SBB EVT LEARN_RA <r0>,...,<r14>             (R_a RAM, 2^-10 ohm; both at gauge boot and every CONFIG_SBB_GAUGE_LEARN_DUMP_S, default 300 s)
 SBB EVT LEARN read_failed err=<esp_err name>
 SBB EVT BTN press | POWEROFF | CHGDISP | WAKE | HOLD_OFF | CHG_START | CHG_DONE | CHG_FAULT | USB_IN | USB_OUT
+SBB EVT BTN REMOTE_OFF                      (BLE POWER_OFF command, sbb_request_power_off(); then the same lines as a
+                                             RUN-mode tap: POWEROFF, then CHGDISP on USB; nothing more in CHGDISP)
 SBB EVT I2C_ERR dev=<GAUGE|EXP> err=<esp_err name>
 SBB EVT SOCF_SHUTDOWN vbat=<mV> soc=<%>      (battery only: Flags[SOCF] on 2 consecutive valid reads;
                                              kill_power(); an optional test sink can send a final report)

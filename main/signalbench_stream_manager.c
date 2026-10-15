@@ -132,6 +132,11 @@ void sb_stream_manager_set_enable(bool enable)
     }
 }
 
+bool sb_stream_manager_get_enable(void)
+{
+    return s_enabled;
+}
+
 esp_err_t sb_stream_manager_set_fpga_protocol(sb_bus_type_t type)
 {
     esp_err_t err;
