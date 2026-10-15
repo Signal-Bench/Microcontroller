@@ -25,6 +25,7 @@
 #include "signalbench_fpga_link.h"
 #include "signalbench_link_records.h"
 #include "signalbench_wire_format.h"
+#include "signalbench_ble_control.h"   // BLE SET_MODE filter (records build), see rec_send_queued()
 
 #ifndef CONFIG_SIGNALBENCH_FPGA_SPI_CLOCK_HZ
 #define CONFIG_SIGNALBENCH_FPGA_SPI_CLOCK_HZ 2000000
@@ -819,6 +820,27 @@ static bool rec_send_queued(void)
             // Subscriber went away: discard, exactly like the raw path.
             rec_discard_queued();
             return true;
+        }
+        // BLE control SET_MODE filter (docs/BLE_CONTROL_FIRMWARE.md): records of a transport
+        // the phone did not ask for are discarded (and so acked) here, before encoding, so a
+        // filtered frame never consumes the Overflow report or the link_dropped flags that the
+        // forwarded transport must still carry. main.c's send-path filter stays as a backstop.
+        {
+            const uint8_t transport = (kind == REC_KIND_CAN) ? SB_CAN_TRANSPORT :
+                                      ((kind == REC_KIND_UART) ? SB_UART_TRANSPORT : SB_DIO_TRANSPORT);
+            if (!sb_ble_control_transport_forwarded(transport)) {
+                if (kind == REC_KIND_CAN) {
+                    s_rec.can_head += s_rec.can_count;
+                    s_rec.can_count = 0;
+                } else if (kind == REC_KIND_UART) {
+                    s_rec.uart_head += s_rec.uart_count;
+                    s_rec.uart_count = 0;
+                } else {
+                    s_rec.ctr_head += s_rec.ctr_count;
+                    s_rec.ctr_count = 0;
+                }
+                continue;
+            }
         }
         switch (kind) {
         case REC_KIND_CAN:

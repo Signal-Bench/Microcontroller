@@ -432,23 +432,29 @@ void sb_i2c_stream_start(const sb_stream_output_t *output)
         s_output.is_ready = NULL;
     }
 
-    if (s_fpga_task_handle != NULL || s_stream_task_handle != NULL) {
-        s_tasks_live = true;
-        return;
+    // Runtime restart (BLE SET_MODE, raw build): after a stop, the two tasks exit
+    // independently (each on its next loop), so one handle may already be NULL while the
+    // other task is still asleep. Set live again and (re)create only the missing task(s);
+    // returning early when *either* handle was set left the simulator half-started.
+    // Single core: the caller (ble_ctl_task, prio 2) cannot preempt a prio 4/5 task between
+    // its "!s_tasks_live" check and vTaskDelete, so a task seen here either keeps running
+    // (it will read live == true) or has already cleared its handle.
+    if (s_fpga_task_handle == NULL && s_stream_task_handle == NULL) {
+        memset(&s_stats, 0, sizeof(s_stats));
+        s_dropped_since_report = 0;
+        s_next_data_byte = 0;
     }
-
-    memset(&s_stats, 0, sizeof(s_stats));
-    s_dropped_since_report = 0;
-    s_next_data_byte = 0;
     s_tasks_live = true;
 
-    if (xTaskCreate(fpga_sim_task, "i2c_fpga_sim_task", SB_SIM_TASK_STACK, NULL, SB_SIM_TASK_PRIO, &s_fpga_task_handle) != pdPASS) {
+    if (s_fpga_task_handle == NULL &&
+        xTaskCreate(fpga_sim_task, "i2c_fpga_sim_task", SB_SIM_TASK_STACK, NULL, SB_SIM_TASK_PRIO, &s_fpga_task_handle) != pdPASS) {
         ESP_LOGE(TAG, "failed to create i2c_fpga_sim_task");
         s_tasks_live = false;
         s_fpga_task_handle = NULL;
         return;
     }
-    if (xTaskCreate(stream_task, "i2c_stream_task", SB_STREAM_TASK_STACK, NULL, SB_STREAM_TASK_PRIO, &s_stream_task_handle) != pdPASS) {
+    if (s_stream_task_handle == NULL &&
+        xTaskCreate(stream_task, "i2c_stream_task", SB_STREAM_TASK_STACK, NULL, SB_STREAM_TASK_PRIO, &s_stream_task_handle) != pdPASS) {
         ESP_LOGE(TAG, "failed to create i2c_stream_task");
         s_tasks_live = false;
         s_stream_task_handle = NULL;

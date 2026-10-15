@@ -10,6 +10,8 @@ TLV values are unchanged. Standalone battery/link-statistics test packets are
 retired; live battery capacity is carried only in the three-byte status prefix.
 The visualizer also reads archived v1 and
 [v2](docs/SB_V2_PACKET_FORMAT.md) captures.
+Phone → board commands (Command 0x0012, Reply 0x0013) are specified in
+[BLE_CONTROL_PROTOCOL.md](docs/BLE_CONTROL_PROTOCOL.md); replies never appear on the data characteristic.
 
 The header tables and wire examples below describe **version 1 captures**.
 They are retained for replay and compatibility. A version 1 frame has:
