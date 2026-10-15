@@ -1,0 +1,6 @@
+# Windows host, Python 3.14 (verified 2026-10-11 in C:\Users\Charles\signalbench-viz\.venv)
+bleak==3.0.2
+matplotlib==3.11.2
+numpy==2.5.4
+# tests only
+pytest==9.1.1
