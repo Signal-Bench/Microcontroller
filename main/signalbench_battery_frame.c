@@ -45,10 +45,7 @@ size_t sb_battery_encode_frame_ex(uint8_t *out, size_t out_max, uint16_t seq,
             out[2] |= SB_MCU_ERROR_BLE;
         }
     }
-    out[SB_WIRE_HEADER_LEN] = SB_TLV_BATTERY_STATUS;
-    out[SB_WIRE_HEADER_LEN + 1u] = SB_BATTERY_STATUS_LEN;
-
-    v = &out[SB_WIRE_HEADER_LEN + 2u];
+    v = &out[SB_WIRE_HEADER_LEN];
     put_le32(&v[0], r->uptime_ms);
     put_le16(&v[4], r->vbat_mv);
     put_le16(&v[6], (uint16_t)r->current_ma);   // two's complement, LE
@@ -60,14 +57,12 @@ size_t sb_battery_encode_frame_ex(uint8_t *out, size_t out_max, uint16_t seq,
 
     if (link != NULL) {
         uint8_t *t = &out[SB_BATTERY_FRAME_LEN];
-        t[0] = SB_TLV_LINK_STATS;
-        t[1] = SB_LINK_STATS_LEN;
-        put_le32(&t[2], link->spi_transactions);
-        put_le32(&t[6], link->link_frames_ok);
-        put_le32(&t[10], link->link_errors);
-        put_le32(&t[14], link->fpga_records_dropped);
-        put_le32(&t[18], link->ble_frames_sent);
-        put_le32(&t[22], link->ble_failures_or_drops);
+        put_le32(&t[0], link->spi_transactions);
+        put_le32(&t[4], link->link_frames_ok);
+        put_le32(&t[8], link->link_errors);
+        put_le32(&t[12], link->fpga_records_dropped);
+        put_le32(&t[16], link->ble_frames_sent);
+        put_le32(&t[20], link->ble_failures_or_drops);
     }
     return frame_len;
 }

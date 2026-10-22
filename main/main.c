@@ -19,6 +19,7 @@
 #include "esp_gatt_common_api.h"
 
 #include "signalbench_stream_manager.h"
+#include "signalbench_ble_control.h"
 #include "sbb.h"
 #include "sdkconfig.h"
 #include "fpga_spi_live/signalbench_fpga_spi_frame.h"
@@ -66,6 +67,14 @@ static const uint8_t BENCHTOP_CHAR_UUID[16] = {
     0x5A, 0xD1, 0x2B, 0x9F, 0x7C, 0x42, 0x4A, 0x3D,
     0xB5, 0x1E, 0x88, 0x5F, 0x11, 0x00, 0x00, 0x00
 };
+static const uint8_t BENCHTOP_COMMAND_UUID[16] = {
+    0x5A, 0xD1, 0x2B, 0x9F, 0x7C, 0x42, 0x4A, 0x3D,
+    0xB5, 0x1E, 0x88, 0x5F, 0x12, 0x00, 0x00, 0x00
+};
+static const uint8_t BENCHTOP_RESULT_UUID[16] = {
+    0x5A, 0xD1, 0x2B, 0x9F, 0x7C, 0x42, 0x4A, 0x3D,
+    0xB5, 0x1E, 0x88, 0x5F, 0x13, 0x00, 0x00, 0x00
+};
 
 static esp_ble_adv_params_t adv_params = {
     .adv_int_min = 0x20,  // 20ms
@@ -93,18 +102,23 @@ enum {
     IDX_CHAR_DECL,
     IDX_CHAR_VAL,
     IDX_CHAR_CFG,
+    IDX_COMMAND_DECL,
+    IDX_COMMAND_VAL,
+    IDX_RESULT_DECL,
+    IDX_RESULT_VAL,
+    IDX_RESULT_CFG,
     IDX_NB,
 };
 
 static uint16_t gatt_handle_table[IDX_NB];
-static esp_gatt_if_t gatt_if_for_notify = ESP_GATT_IF_NONE;
-static uint16_t conn_id_for_notify = 0;
-static bool is_connected = false;
-static bool notify_enabled = false;
-static bool notify_congested = false;
+static _Atomic(esp_gatt_if_t) gatt_if_for_notify = ESP_GATT_IF_NONE;
+static atomic_uint_fast16_t conn_id_for_notify = 0;
+static atomic_bool is_connected = false;
+static atomic_bool notify_enabled = false;
+static atomic_bool notify_congested = false;
 static bool adv_data_configured = false;
 static uint8_t adv_config_done = 0;
-static uint16_t gatt_mtu = 23;
+static atomic_uint_fast16_t gatt_mtu = 23;
 // BLE failure history for the MCU/app error byte, cumulative since boot.
 // Keep this atomic so the send callback can be used by any stream task.
 //   ble_notify_err:  esp_ble_gatts_send_indicate() errors (frame handed over and
@@ -116,6 +130,9 @@ static atomic_uint_fast32_t ble_notify_err;
 static const uint16_t primary_service_uuid = ESP_GATT_UUID_PRI_SERVICE;
 static const uint16_t character_declaration_uuid = ESP_GATT_UUID_CHAR_DECLARE;
 static const uint16_t character_client_config_uuid = ESP_GATT_UUID_CHAR_CLIENT_CONFIG;
+static const uint8_t char_prop_read_notify_write = ESP_GATT_CHAR_PROP_BIT_READ | ESP_GATT_CHAR_PROP_BIT_NOTIFY |
+    ESP_GATT_CHAR_PROP_BIT_WRITE | ESP_GATT_CHAR_PROP_BIT_WRITE_NR;
+static const uint8_t char_prop_write = ESP_GATT_CHAR_PROP_BIT_WRITE | ESP_GATT_CHAR_PROP_BIT_WRITE_NR;
 static const uint8_t char_prop_read_notify = ESP_GATT_CHAR_PROP_BIT_READ | ESP_GATT_CHAR_PROP_BIT_NOTIFY;
 static const uint8_t cccd_default[2] = {0x00, 0x00};
 
@@ -129,12 +146,12 @@ static const esp_gatts_attr_db_t gatt_db[IDX_NB] = {
     [IDX_CHAR_DECL] = {
         {ESP_GATT_AUTO_RSP},
         {ESP_UUID_LEN_16, (uint8_t *)&character_declaration_uuid, ESP_GATT_PERM_READ,
-         sizeof(uint8_t), sizeof(uint8_t), (uint8_t *)&char_prop_read_notify}
+         sizeof(uint8_t), sizeof(uint8_t), (uint8_t *)&char_prop_read_notify_write}
     },
 
     [IDX_CHAR_VAL] = {
-        {ESP_GATT_AUTO_RSP},
-        {ESP_UUID_LEN_128, (uint8_t *)BENCHTOP_CHAR_UUID, ESP_GATT_PERM_READ,
+        {ESP_GATT_RSP_BY_APP},
+        {ESP_UUID_LEN_128, (uint8_t *)BENCHTOP_CHAR_UUID, ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE,
          DATA_CHUNK_SIZE, 0, NULL}
     },
 
@@ -143,11 +160,40 @@ static const esp_gatts_attr_db_t gatt_db[IDX_NB] = {
         {ESP_UUID_LEN_16, (uint8_t *)&character_client_config_uuid, ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE,
          sizeof(cccd_default), sizeof(cccd_default), (uint8_t *)cccd_default}
     },
+    [IDX_COMMAND_DECL] = {
+        {ESP_GATT_AUTO_RSP},
+        {ESP_UUID_LEN_16, (uint8_t *)&character_declaration_uuid, ESP_GATT_PERM_READ,
+         sizeof(uint8_t), sizeof(uint8_t), (uint8_t *)&char_prop_write}
+    },
+    [IDX_COMMAND_VAL] = {
+        {ESP_GATT_RSP_BY_APP},
+        {ESP_UUID_LEN_128, (uint8_t *)BENCHTOP_COMMAND_UUID, ESP_GATT_PERM_WRITE, 1, 0, NULL}
+    },
+    [IDX_RESULT_DECL] = {
+        {ESP_GATT_AUTO_RSP},
+        {ESP_UUID_LEN_16, (uint8_t *)&character_declaration_uuid, ESP_GATT_PERM_READ,
+         sizeof(uint8_t), sizeof(uint8_t), (uint8_t *)&char_prop_read_notify}
+    },
+    [IDX_RESULT_VAL] = {
+        {ESP_GATT_RSP_BY_APP},
+        {ESP_UUID_LEN_128, (uint8_t *)BENCHTOP_RESULT_UUID, ESP_GATT_PERM_READ,
+         SB_CONTROL_RESULT_LEN, 0, NULL}
+    },
+    [IDX_RESULT_CFG] = {
+        {ESP_GATT_RSP_BY_APP},
+        {ESP_UUID_LEN_16, (uint8_t *)&character_client_config_uuid, ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE,
+         sizeof(cccd_default), sizeof(cccd_default), (uint8_t *)cccd_default}
+    },
 };
+
+static bool sb_ble_link_ready(void)
+{
+    return is_connected && notify_enabled && gatt_if_for_notify != ESP_GATT_IF_NONE;
+}
 
 bool sb_ble_stream_ready(void)
 {
-    if (!is_connected || !notify_enabled || gatt_if_for_notify == ESP_GATT_IF_NONE) {
+    if (!sb_ble_link_ready() || sb_ble_control_get_protocol() == SB_BUS_NONE) {
         return false;
     }
 #if CONFIG_SIGNALBENCH_SPI_LIVE_FPGA && CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS
@@ -209,7 +255,16 @@ bool sb_ble_send_data_stream(const uint8_t *data, size_t len)
     if (data == NULL || len < SB_WIRE_HEADER_LEN || len > DATA_CHUNK_SIZE) {
         return false;
     }
-    if (!sb_ble_stream_ready() || notify_congested) {
+    if (!sb_ble_link_ready() || notify_congested) {
+        return false;
+    }
+    // Unknown-protocol telemetry is header-only and fits the default ATT MTU.
+    // Never send a captured payload before this app selects a usable protocol.
+    if (data[SB_WIRE_PROTOCOL_OFFSET] == SB_BUS_NONE) {
+        if (len != SB_WIRE_HEADER_LEN || sb_ble_control_get_protocol() != SB_BUS_NONE) {
+            return false;
+        }
+    } else if (!sb_ble_stream_ready()) {
         return false;
     }
 
@@ -226,7 +281,7 @@ bool sb_ble_send_data_stream(const uint8_t *data, size_t len)
     // has no free buffer for this link, so a refused frame stays with the
     // caller (and its FPGA data unacked) instead of piling up in the BTC queue.
     const uint16_t sendable = esp_ble_get_cur_sendable_packets_num(conn_id_for_notify);
-    if (sendable == 0) {
+    if (sendable == 0 || (sb_ble_control_reply_pending() && sendable <= 1)) {
         return false;
     }
 
@@ -253,6 +308,14 @@ bool sb_ble_send_data_stream(const uint8_t *data, size_t len)
         return false;
     }
     return true;
+}
+
+static void sb_ble_send_no_protocol(void)
+{
+    uint8_t packet[SB_WIRE_HEADER_LEN];
+    if (sb_wire_write_header(packet, sizeof(packet), SB_BUS_NONE, 0u, 0u)) {
+        (void)sb_ble_send_data_stream(packet, sizeof(packet));
+    }
 }
 
 // Quiesce data streaming when the board is about to power off.
@@ -359,6 +422,23 @@ static void app_main_original_backup(void)
         return;
     }
 
+    // Finish the capture/control setup before advertising can accept writes.
+    const sb_stream_output_t output = {
+        .tx = sb_ble_send_data_stream,
+        .is_ready = sb_ble_stream_ready,
+        .max_len = sb_ble_max_payload,
+    };
+    sb_stream_manager_init(&output);
+    (void)sb_stream_manager_select(SB_BUS_SPI);
+    ESP_ERROR_CHECK(sb_ble_control_init(sb_stream_manager_set_fpga_protocol, sb_ble_send_no_protocol));
+
+    // Battery/link statistics travel in each data packet's status prefix.
+    const sbb_report_sink_t power_hooks = {
+        .prepare_shutdown = sb_ble_prepare_shutdown,
+        .resume = sb_ble_resume_after_shutdown,
+    };
+    sbb_set_report_sink(&power_hooks);
+
     adv_config_done = ADV_CONFIG_FLAG | SCAN_RSP_CONFIG_FLAG;
     adv_data_configured = false;
 
@@ -374,22 +454,6 @@ static void app_main_original_backup(void)
         adv_config_done &= (uint8_t)(~SCAN_RSP_CONFIG_FLAG);
     }
     start_advertising_if_ready();
-
-    sb_stream_output_t output = {
-        .tx = sb_ble_send_data_stream,
-        .is_ready = sb_ble_stream_ready,
-        .max_len = sb_ble_max_payload,
-    };
-    sb_stream_manager_init(&output);
-    (void)sb_stream_manager_select(SB_BUS_SPI);
-
-    // Power hooks only. Battery/link-statistics test packets are retired;
-    // battery percentage and errors travel in each data packet's prefix.
-    const sbb_report_sink_t power_hooks = {
-        .prepare_shutdown = sb_ble_prepare_shutdown,
-        .resume = sb_ble_resume_after_shutdown,
-    };
-    sbb_set_report_sink(&power_hooks);
 }
 
 void app_main(void)
@@ -470,9 +534,17 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
             break;
         }
         memcpy(gatt_handle_table, param->add_attr_tab.handles, sizeof(gatt_handle_table));
+        sb_ble_control_set_handles(gatt_handle_table[IDX_COMMAND_VAL], gatt_handle_table[IDX_CHAR_VAL],
+                                   gatt_handle_table[IDX_RESULT_VAL], gatt_handle_table[IDX_RESULT_CFG]);
         esp_ble_gatts_start_service(gatt_handle_table[IDX_SVC]);
         break;
     case ESP_GATTS_CONNECT_EVT:
+        // Streaming and control share one owner. Do not replace its handles
+        // or route its queued results to a second central.
+        if (is_connected) {
+            (void)esp_ble_gatts_close(gatts_if, param->connect.conn_id);
+            return;
+        }
         esp_ble_conn_update_params_t conn_params = {0};
         memcpy(conn_params.bda, param->connect.remote_bda, sizeof(esp_bd_addr_t));
         conn_params.latency = 0;
@@ -493,20 +565,31 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
         }
         break;
     case ESP_GATTS_MTU_EVT:
+        if (!is_connected || param->mtu.conn_id != conn_id_for_notify) {
+            return;
+        }
         gatt_mtu = param->mtu.mtu;
         ESP_LOGI(CONN_TAG, "MTU updated: %u", gatt_mtu);
         break;
     case ESP_GATTS_CONGEST_EVT:
+        if (!is_connected || param->congest.conn_id != conn_id_for_notify) {
+            return;
+        }
         notify_congested = param->congest.congested;
         break;
     case ESP_GATTS_WRITE_EVT:
-        if (param->write.handle == gatt_handle_table[IDX_CHAR_CFG] && param->write.len == 2) {
+        if (is_connected && param->write.conn_id == conn_id_for_notify &&
+            !param->write.is_prep && param->write.offset == 0 &&
+            param->write.handle == gatt_handle_table[IDX_CHAR_CFG] && param->write.len == 2) {
             uint16_t cccd = param->write.value[1] << 8 | param->write.value[0];
             notify_enabled = (cccd == 0x0001);
             ESP_LOGI(CONN_TAG, "Notify %s", notify_enabled ? "enabled" : "disabled");
         }
         break;
     case ESP_GATTS_DISCONNECT_EVT:
+        if (!is_connected || param->disconnect.conn_id != conn_id_for_notify) {
+            return;
+        }
         ESP_LOGI(CONN_TAG, "Disconnected, remote "ESP_BD_ADDR_STR", reason 0x%02x",
                 ESP_BD_ADDR_HEX(param->disconnect.remote_bda), param->disconnect.reason);
         is_connected = false;
@@ -519,4 +602,5 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
     default:
         break;
     }
+    sb_ble_control_on_event(event, gatts_if, param);
 }

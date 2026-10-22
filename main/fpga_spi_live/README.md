@@ -45,8 +45,8 @@ It keeps `GPIO26/GPIO27` free for USB Serial/JTAG.
 
 ## Framed FPGA SPI Flow
 
-Every SPI transfer is one frame (`CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES`,
-default 2048 bytes). In short:
+Every capture-read transfer is one frame (`CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES`,
+default 2048 bytes):
 
 1. The MCU builds a 10-byte control block at the start of MOSI: magic `5C`,
    **ack** (offset of the next sample it needs), read length, flags, CRC-16.
@@ -89,19 +89,26 @@ never while DMA owns it.
 
 ### Output Shape
 
-New samples are wrapped in SignalBench status-prefix packets (battery %, FPGA
-errors, MCU/app errors, Transport SPI TLV, CS = 0, Mode = 0, SPI Data TLV), in chunks of up to
-230 bytes, so a chunk never splits a 16-bit sample. A frame is
-`14 + chunk` bytes; the phone must negotiate ATT MTU of at least 247
+New samples are wrapped in SignalBench packets (five-byte battery/FPGA-error/
+MCU-error/protocol/length header followed only by captured sample bytes), in chunks of up
+to 238 bytes, so a chunk never splits a 16-bit sample. A frame is
+`5 + chunk` bytes; the phone must negotiate ATT MTU of at least 246
 for full chunks. Only new samples are forwarded: the header, CRC and padding
 are stripped, and duplicates from resends are dropped.
 
 If BLE rejects a chunk, the reader keeps it and retries it with the same
 internal counter before reading new data. The counter is not sent over BLE;
 the three status bytes are refreshed on each send attempt. The FPGA keeps buffering meanwhile.
-BOOT switching remains removed, and changing the active MCU stream sends no
-FPGA control traffic. `sb_fpga_spi_live_send_mode()` returns
-`ESP_ERR_NOT_SUPPORTED` for valid types without transmitting anything.
+BOOT switching remains removed. App commands use
+[`BLE_CONTROL_PROTOCOL.md`](../../docs/BLE_CONTROL_PROTOCOL.md): a raw selector
+`00` through `04` is sent on MOSI in a separate CS-low, eight-clock transaction.
+The command task shares the capture task's SPI mutex. The existing `5C` read/ACK
+block and all data framing are unchanged. FPGA gateware must decode that short
+transaction; older images ignore MOSI or do not implement selector commands.
+SPI success confirms transmission, not a mode change inside the FPGA.
+Before a valid selector is transmitted for the current BLE connection, capture
+payloads are withheld. Telemetry instead sends a five-byte packet once per second:
+`[battery] [FPGA errors] FF FF 00` (MCU error and protocol are `FF`, value length is zero).
 
 ## Diagnostics
 
@@ -159,7 +166,7 @@ left for later:
 - **Connection interval** is min 0x10 / max 0x20 (20–40 ms). Request 7.5 ms,
   the 2M PHY and data length extension, then measure what the phone actually
   grants.
-- **Chunk size.** The current format fits 230 sample bytes in a 244-byte packet,
+- **Chunk size.** The current format fits 238 sample bytes in a 243-byte packet,
   preserving sample boundaries. See [the packet format](../../docs/STATUS_TLV_PACKET_FORMAT.md).
 - Reads are paced by the poll timer, not by BLE readiness. Once BLE can keep
   up, pacing reads by BLE credit would be simpler.
@@ -169,7 +176,7 @@ left for later:
 Run `idf.py build` in the project root. On a Linux host with GCC, run
 `make -C main/fpga_spi_live/tests test` for sanitizer-enabled tests:
 
-- `test_spi_frame`: the status-prefix BLE TLV packager, bounds, status overlay, and retry behavior.
+- `test_spi_frame`: the five-byte-header BLE values packager, bounds, status overlay, and retry behavior.
 - `test_fpga_link`: CRC, control block, bad-frame rejection, resend overlap,
   resync, 32-bit offset wrap, counter accounting, and a replay of
   `tests/vectors/fpga_frames.txt`. That file holds real transfers from the

@@ -1,7 +1,7 @@
 """Interop: compile the ESP32 firmware's own SB-frame encoders (host-pure C,
 firmware/integration/main/fpga_spi_live/signalbench_link_records.c: sb_can_encode_frame and
-sb_uart_encode_frame) and parse their output. Skipped when gcc or the source is absent
-(e.g. on the Windows host)."""
+sb_uart_encode_frame) and parse their output. Uses gcc or the portable Zig host
+compiler when available; skipped only when no compiler or source is present."""
 import os
 import shutil
 import subprocess
@@ -23,6 +23,9 @@ FW = next((os.path.normpath(p) for p in _FW_CANDIDATES
            if os.path.isfile(os.path.join(p, "signalbench_link_records.c"))),
           os.path.normpath(_FW_CANDIDATES[0]))
 FW_C = os.path.join(FW, "signalbench_link_records.c")
+ZIG = os.path.abspath(os.path.join(HERE, "..", "..", "..", "build", "host_tools", "ziglang",
+                                  "zig.exe" if os.name == "nt" else "zig"))
+COMPILER = [shutil.which("gcc")] if shutil.which("gcc") else ([ZIG, "cc"] if os.path.isfile(ZIG) else None)
 SRC = r"""
 #include <stdio.h>
 #include <string.h>
@@ -62,52 +65,35 @@ int main(void){
 """
 
 
-@pytest.mark.skipif(shutil.which("gcc") is None or not os.path.exists(FW_C),
-                    reason="gcc or firmware source not available")
+@pytest.mark.skipif(COMPILER is None or not os.path.exists(FW_C),
+                    reason="host C compiler or firmware source not available")
 def test_parse_firmware_encoder_output(tmp_path):
     c = tmp_path / "x.c"
     c.write_text(SRC)
-    exe = tmp_path / "x"
+    exe = tmp_path / ("x.exe" if os.name == "nt" else "x")
     main_dir = os.path.dirname(FW)
     board_include = os.path.join(main_dir, "..", "components", "signalbench_board", "include")
-    subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", FW,
+    subprocess.run(COMPILER + ["-std=c11", "-Wall", "-Wextra", "-Werror", "-I", FW,
                     "-I", main_dir, "-I", board_include, "-o", str(exe), str(c), FW_C,
                     os.path.join(main_dir, "signalbench_battery_frame.c")], check=True)
     lines = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.split()
-    assert all(bytes.fromhex(line)[3:5] == b"\x01\x01" and len(bytes.fromhex(line)) <= 244 for line in lines)
+    assert all(bytes.fromhex(line)[4] == len(bytes.fromhex(line)) - 5 and len(bytes.fromhex(line)) <= 244 for line in lines)
 
     f = sb.parse_frame(bytes.fromhex(lines[0]))
-    assert f.seq is None and f.flags == 0x03 and f.overflow == 300 and f.unknown_tlvs == []
-    assert f.battery_pct is None and f.fpga_errors == 0x50 and f.mcu_errors == 0
-    got = [(r.can_id, r.dlc, r.data, r.rtr, r.err, r.rec_dropped, r.link_dropped, r.timestamp) for r in f.can]
-    assert got == [
-        (0x123, 8, bytes(0x11 * (i + 1) for i in range(8)), False, 0, False, True, 0x12345),
-        (0x18FF50E5, 0, b"", False, 0, True, True, 0xDEADBEEF),
-        (0x456, 4, b"", True, 3, False, True, 7),
-        (0x7FF, 8, bytes(range(8)), False, 4, False, True, 9),   # wire DLC 12 -> TLV DLC 8
-    ]
-    assert f.can[1].extended and not f.can[0].extended
+    assert f.seq is None and f.flags == sb.HDR_DROPPED and f.overflow == 0
+    assert f.battery_pct is None and f.fpga_errors == 0x50 and f.mcu_errors == 0x40
+    assert f.payload == bytes.fromhex("11 22 33 44 55 66 77 88 00 01 02 03 04 05 06 07")
+    assert not f.can and not f.unknown_tlvs
     f2 = sb.parse_frame(bytes.fromhex(lines[1]))
-    assert f2.flags == 0x02 and len(f2.can) == 1 and f2.can[0].rec_dropped and not f2.can[0].link_dropped
-
+    assert len(f2.raw) == 5 and f2.payload == b"" and f2.flags == sb.HDR_DROPPED
     u = sb.parse_frame(bytes.fromhex(lines[2]))
-    assert u.transport == sb.TR_UART and u.seq is None and u.overflow == 5 and u.unknown_tlvs == []
-    assert u.fpga_errors == 0x50
-    assert u.baud is None   # section 5: no top-level 0x50
-    assert [(r.chan, r.baud, r.ts_us, r.data, r.status) for r in u.uart] == [
-        (0, 115200, 10000, b"AT\r", 0),
-        (1, 115200, 20000, b"OK", sb.UART_ST_FRAMING),
-        (2, 19200, 30000, b"\x00", sb.UART_ST_BREAK),
-        (0, 115200, 40000, b"~", sb.UART_ST_DROPPED),
-    ]
-
+    assert u.transport == sb.TR_UART and u.payload == b"AT\rOK\x00~"
+    assert u.fpga_errors == 0x50 and u.mcu_errors == 0x40 and not u.uart
     battery = sb.parse_frame(bytes.fromhex(lines[3]))
-    assert len(battery.raw) == 50 and battery.transport == sb.TR_SYSTEM and battery.seq is None
-    assert battery.battery_pct == 57 and battery.fpga_errors == 0 and battery.mcu_errors == 0
-    assert battery.battery.current_mA == -250 and battery.battery.soc_pct == 57
-    assert battery.battery.gauge_flags == 0x0189 and battery.battery.state == 2
-    assert battery.unknown_tlvs[0][0] == 0xB2 and len(battery.unknown_tlvs[0][1]) == 24
-    assert len(bytes.fromhex(lines[4])) == 24 and sb.parse_frame(bytes.fromhex(lines[4])).seq is None
+    assert len(battery.raw) == 45 and battery.transport == sb.TR_SYSTEM
+    assert battery.battery_pct == 57 and battery.battery is None
+    assert len(battery.payload) == 40  # test-only measurement + stats values
+    assert len(bytes.fromhex(lines[4])) == 21
     counter = sb.parse_frame(bytes.fromhex(lines[5]))
-    assert len(counter.raw) == 21 and counter.transport == sb.TR_DIO and counter.flags == 2
-    assert counter.unknown_tlvs[0] == (0x30, b"\x02")
+    assert len(counter.raw) == 6 and counter.transport == sb.TR_DIO and counter.flags == 2
+    assert counter.payload == b"\x02"

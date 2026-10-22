@@ -24,7 +24,7 @@ static const char *TAG = "SB_STREAM_MGR";
 
 static const sb_stream_driver_t *s_drivers[SB_BUS_COUNT];
 static sb_bus_type_t s_active = SB_BUS_SPI;
-static sb_bus_type_t s_fpga_protocol = SB_BUS_SPI;
+static sb_bus_type_t s_fpga_protocol = SB_BUS_NONE;
 static bool s_initialized;
 static bool s_enabled = true;
 static sb_stream_output_t s_output;
@@ -37,6 +37,7 @@ const char *sb_bus_type_to_str(sb_bus_type_t type)
     case SB_BUS_DIO: return "DIO";
     case SB_BUS_CAN: return "CAN";
     case SB_BUS_UART: return "UART";
+    case SB_BUS_NONE: return "NONE";
     default: return "UNKNOWN";
     }
 }
@@ -142,18 +143,16 @@ esp_err_t sb_stream_manager_set_fpga_protocol(sb_bus_type_t type)
 
 #if CONFIG_SIGNALBENCH_SPI_LIVE_FPGA
     err = sb_fpga_spi_live_send_mode(type);
-
+#else
+    err = ESP_ERR_NOT_SUPPORTED;
+#endif
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "FPGA mode select failed (mode=%s): %s",
+        ESP_LOGW(TAG, "FPGA mode request failed (mode=%s): %s",
                  sb_bus_type_to_str(type), esp_err_to_name(err));
         return err;
     }
-#else
-    ESP_LOGI(TAG, "TODO: send mode select to FPGA over control SPI (mode=%s)", sb_bus_type_to_str(type));
-    err = ESP_OK;
-#endif
 
     s_fpga_protocol = type;
-    ESP_LOGI(TAG, "FPGA protocol selected: %s", sb_bus_type_to_str(type));
+    ESP_LOGI(TAG, "FPGA protocol request transmitted: %s (no FPGA confirmation)", sb_bus_type_to_str(type));
     return err;
 }

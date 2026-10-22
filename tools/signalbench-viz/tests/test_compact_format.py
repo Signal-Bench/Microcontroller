@@ -48,7 +48,7 @@ def test_mixed_version_notifications_and_truncated_tail():
     assert [f.raw for f in frames] == [V2] and len(errors) == 1
     for n in range(len(V2)):
         with pytest.raises(sb.ParseError):
-            sb.parse_frame(V2[:n])
+            sb.parse_frame(V2[:n], packet_format="legacy")
 
 
 def test_compact_packets_reach_the_logging_and_shutdown_pipeline(tmp_path):

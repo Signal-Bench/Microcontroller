@@ -1,49 +1,84 @@
-# SignalBench status bytes + TLV packets
+# SignalBench five-byte header and captured values
 
-Current ESP32 BLE packets use the layout below. This replaces the SB v1/v2
-envelope. The FPGA-to-ESP32 SPI protocol and existing payload TLV values are
-unchanged.
-
-## Layout
+Each BLE data notification contains this fixed header followed by captured bus
+bytes. It replaces the SB v1/v2 envelope and all inner TLV tags. The framed
+FPGA-to-ESP32 SPI link remains unchanged; the MCU strips its link/record metadata
+before building BLE values.
 
 ```text
-[battery %] [FPGA errors] [MCU/app errors] [01 01 transport] [type length value] ...
+[battery %] [FPGA errors] [MCU errors] [protocol] [value length] [captured bytes...]
 ```
 
-| Offset | Size | Meaning |
+| Offset | Bytes | Meaning |
 | --- | --- | --- |
-| 0 | 1 | Remaining battery charge: decimal 0–100; `FF` means unavailable |
+| 0 | 1 | Remaining battery charge: decimal 0?100; `FF` means unavailable |
 | 1 | 1 | FPGA/link error bitmask, defined below |
-| 2 | 1 | Microcontroller/firmware error bitmask, defined below |
-| 3 | 1 | `01`: Transport Type TLV |
-| 4 | 1 | `01`: its value length |
-| 5 | 1 | Transport: I2C `00`, SPI `01`, DIO `02`, CAN `03`, UART `04` |
-| 6 onward | variable | Existing TLVs: one-byte type, one-byte value length, then value |
+| 2 | 1 | MCU error bitmask; `FF` is the special no-protocol error |
+| 3 | 1 | I2C `00`, SPI `01`, DIO `02`, CAN `03`, UART `04`; unselected `FF` |
+| 4 | 1 | Number of captured value bytes after this header: 0?239 (`00`?`EF`) |
+| 5+ | Length | Only captured data bytes, verbatim |
 
-The requested status prefix is **3 bytes**. The required Transport TLV adds
-another 3 bytes, making **6 common bytes** before transport-specific TLVs.
-There is no magic, version, sequence, or total-length field. Internal firmware
-send counters are not transmitted.
+The header is **5 bytes**; byte 4 equals the notification length minus 5.
+There are no inner type/length bytes, IDs, DLCs, channel IDs, baud rates,
+timestamps, SPI settings, overflow counts, magic, version, sequence, or checksum.
+A captured byte may have any value, including `00`, `FF`, or bytes resembling
+old TLV tags. Do not scan or skip tags inside this payload.
 
-Battery percentage and errors are attached to every data packet. Standalone
-battery (`B0`) and battery-plus-link-statistics (`B0` + `B2`, System `10`)
-packets were test traffic and are no longer emitted. No periodic battery packet
-or final battery shutdown packet is sent. With no data traffic there is no
-separate battery notification. Board monitoring and low-battery power control
+Each notification contains one complete packet of at most 244 bytes and no
+larger than ATT MTU minus three. Preserve notification boundaries and reject
+invalid battery percentages, mismatched lengths and oversized packets. Captured
+byte order is preserved; the envelope imposes no numeric endianness on values.
+
+## Default before protocol selection
+
+On boot and each new BLE connection, protocol defaults to **`FF`**. While the app
+subscribes, the ESP32 sends this header-only packet once per second, including at
+the default ATT MTU:
+
+```text
+[battery %] [FPGA errors] FF FF 00
+```
+
+No bytes or padding follow it. MCU `FF` means **"no data type protocol received"**.
+Check the whole-byte sentinel before decoding error bits; it does not mean all
+individual errors or packet loss. Battery and FPGA status remain meaningful.
+
+Capture notifications start after a valid `00`?`04` command is transmitted on
+MOSI. A failed command leaves the previous selection unchanged. Disconnect
+resets BLE selection. Command `FF` is invalid. See
+[BLE_CONTROL_PROTOCOL.md](BLE_CONTROL_PROTOCOL.md) for writes and results.
+
+Standalone battery/link-statistics test packets are retired. Production sends
+battery capacity and errors in the header. Board monitoring and power control
 continue independently.
 
-Each BLE notification contains exactly one complete packet, at most 244 bytes
-and no larger than ATT MTU minus three. Receivers must preserve notification
-boundaries and consume TLVs to that boundary. Reject invalid battery percentages,
-missing/duplicate Transport TLVs, truncated TLV headers or values, and oversized
-packets. Skip unknown TLV types by their lengths. Concatenated packets cannot
-reliably be separated or detected without an external boundary.
+## Captured values by protocol
+
+| Protocol | Value bytes |
+| --- | --- |
+| I2C `00` | Captured data bytes; compact START/address/STOP tokens are consumed internally |
+| SPI `01` | Raw sample bytes, with no chip-select or mode fields |
+| DIO `02` | Sampled digital state; the current P1.10 record adapter sends `02` for high, `00` for low (bit 1), without edge counts/timestamps |
+| CAN `03` | Concatenated data fields in record order; classic DLC is clamped to eight bytes; RTR and DLC-zero records contribute no bytes |
+| UART `04` | Received bytes in arrival order across channels, including the received `00` for break |
+
+Record adapters still inspect FPGA metadata internally for parsing and error
+flags. CAN IDs, record boundaries, UART channel identity, baud and device timing
+cannot be recovered from this values-only format. Packet boundaries are batching
+boundaries and do not identify CAN frames or UART messages. Empty CAN records
+can produce a selected-protocol header with length zero; errors still apply.
+
+The current raw FPGA build forwards its samples as SPI. Changing the app selector
+sends a command; it does not prove the FPGA switched or define another raw decoder.
+A records build recognizes CAN/UART/DIO input records and emits their captured
+values with the matching protocol code. Matching FPGA selector support is required.
 
 ## Error indicators
 
-Both error bytes are bitmasks: `00` means no indicated errors, and multiple
-errors are combined with bitwise OR. These are MCU-observed FPGA/link errors,
-not a new FPGA register or a change to the SPI frame header.
+The FPGA error byte is a bitmask. The MCU error byte is a bitmask except for the
+special whole-byte code `FF` described above. For bitmasks, `00` means no indicated
+errors and multiple errors are combined with bitwise OR. These are MCU-observed
+FPGA/link errors, not a new FPGA register or a change to the SPI frame header.
 
 | FPGA mask | Meaning |
 | --- | --- |
@@ -64,13 +99,19 @@ not a new FPGA register or a change to the SPI frame header.
 | `08` | BLE notification API failure |
 | `10` | Battery gauge invalid/unavailable |
 | `20` | Board-expander status unavailable or charger fault |
-| `40` | Generic stream packet reports overflow/dropped data |
+| `40` | This packet reports overflow or dropped data (including CAN/UART/DIO) |
 | `80` | Reserved; currently zero |
+
+These bit assignments integrate the supplied `message.txt` error tables. Its
+six-byte header and inner-TLV description is superseded by the five-byte layout above.
+
+MCU whole-byte error `FF`: **no data type protocol received**. Check this value
+before decoding individual MCU bits.
 
 FPGA link and MCU stream bits reflect nonzero cumulative counters in the current
 stream session, so they can remain set after recovery. Those counters reset when
 the stream restarts. BLE API failure history lasts until MCU reboot. Capture
-errors and generic packet-loss flags describe the packet; gauge/board validity
+errors and MCU packet-loss flags describe the packet; gauge/board validity
 and charger fault describe the latest board snapshot. A shared send step adds
 that snapshot to every transport while preserving packet-specific error bits.
 
@@ -78,41 +119,44 @@ The MCU cannot report errors occurring inside the receiving phone application
 without an application feedback channel. The third byte currently describes
 microcontroller/firmware errors observable on the PCB.
 
-## Data example and packet sizes
+## Examples and sizes
 
-SPI data at 57% charge, no indicated errors, chip select 0, mode 0, two
-little-endian 16-bit samples `0x1234` and `0xABCD`:
+SPI at 57%, no errors, captured bytes `34 12 CD AB`:
 
 ```text
-39 00 00   01 01 01   20 01 00   21 01 00   22 04 34 12 CD AB
+39 00 00 01 04 34 12 CD AB
 ```
 
-This is 18 bytes total: three status bytes, three bytes for Transport Type,
-three for chip select, three for mode, two for the data TLV header, and four
-sample bytes. Existing multibyte TLV values retain their byte order and units.
+CAN at 95%, no errors, eight captured data bytes:
 
-| Packet | Complete size |
-| --- | --- |
-| SPI: CS + mode + data TLVs | 14 bytes + sample data; up to 230 sample bytes / 244 total |
-| CAN: eight standard or extended DLC-8 records | 238 bytes; 242 with Overflow TLV |
-| UART: one run, no status TLV | 23 bytes + data; up to 221 data bytes / 244 total |
-| DIO: channel mask + one edge-counter record | 21 bytes |
+```text
+5F 00 00 03 08 11 22 33 44 55 66 77 88
+```
 
-SPI chunks stay even-sized to preserve 16-bit samples. Existing per-record
-timestamps, status, and Overflow TLVs remain available; the old envelope flags
-are represented by the error bytes and those TLVs.
+UART at 57%, FPGA CRC error `04`, MCU BLE failure `08`, received ASCII `AT`:
+
+```text
+39 04 08 04 02 41 54
+```
+
+All packets are **5 + value length** bytes. Capacity is 239 value bytes. The raw
+SPI path uses even chunks of at most 238 bytes to keep 16-bit samples together
+(243 bytes total, requiring ATT MTU at least 246). CAN batching preserves whole
+data fields: 29 eight-byte fields fit in 237 bytes. UART can fill all 239 bytes.
 
 ## Receiver and capture compatibility
 
-The bundled visualizer defaults to this format for live BLE. It also reads
-archived v1/v2 captures. Because arbitrary status bytes can resemble old magic
-bytes, automatic detection rejects ambiguous packets. Use
-`--packet-format status` or `--packet-format legacy` for unlabelled captures
-when needed. New captures record their packet format outside the wire bytes.
+The bundled visualizer uses this format for live BLE, displays captured values
+in hex/ASCII, and logs one row per current packet to `values.csv`, including
+empty defaults. Rows retain protocol, raw values, packet index and all header
+status fields; `csv2replay.py` rebuilds these packets byte for byte. The packet
+index is local to the receiver and cannot detect loss before reception.
 
-Current CSV rows include `packet_index`, `battery_pct`, `fpga_errors`, and
-`mcu_errors`. `sb_seq` is empty for current packets, and no sequence-gap estimate
-is made for them. `packet_index` is a receiver-local counter used to keep CSV
-replay groups distinct; it cannot reveal packets lost before reception. Raw
-capture remains the way to retain all received TLVs. The visualizer retains
-the old battery-report decoder and battery test views for archived captures.
+Archived SB v1/v2 captures retain their TLV decoders and metadata views. They
+start with `53 42`; current packets may coincidentally start with those bytes.
+Automatic replay refuses packets valid in both formats. Use `--packet-format
+legacy` for old unlabelled archives or `--packet-format status` for current raw
+packets. New raw captures label their format outside the wire bytes. Existing
+captures made with the superseded six-byte or five-byte-plus-inner-TLV formats
+must be converted or opened with their matching old decoder; they are not the
+current values-only format.

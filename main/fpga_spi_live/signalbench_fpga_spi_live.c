@@ -1,6 +1,7 @@
 #include "signalbench_fpga_spi_live.h"
 
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -22,6 +23,7 @@
 #include "signalbench_board_pins.h"
 #include "signalbench_stream_frame.h"
 #include "signalbench_fpga_spi_frame.h"
+#include "signalbench_fpga_spi_control.h"
 #include "signalbench_fpga_link.h"
 #include "signalbench_link_records.h"
 #include "signalbench_wire_format.h"
@@ -124,7 +126,7 @@ typedef struct {
 
 static bool s_enable = true;
 static bool s_task_live;
-static bool s_spi_ready;
+static atomic_bool s_spi_ready;
 static spi_device_handle_t s_fpga_dev;
 static SemaphoreHandle_t s_spi_mutex;
 static TaskHandle_t s_task_handle;
@@ -429,7 +431,19 @@ static void dump_rx_raw_console(const uint8_t *rx_buf, size_t len)
 
 esp_err_t sb_fpga_spi_live_send_mode(sb_bus_type_t type)
 {
-    return sb_bus_type_is_valid(type) ? ESP_ERR_NOT_SUPPORTED : ESP_ERR_INVALID_ARG;
+    if (!sb_bus_type_is_valid(type)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    // Initialization belongs to the capture task. Do not race its bus/DMA
+    // setup or reclaim USB pads from a second task if initialization failed.
+    if (!s_spi_ready || s_spi_mutex == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    // A separate CS-low, 8-clock transaction carries the same raw enum byte
+    // as data header byte 3. Never splice it into the 0x5C read/ACK block:
+    // that block has its own CRC and is consumed by the framed reader.
+    // No partial MISO frame is parsed or acknowledged.
+    return sb_fpga_spi_send_mode(s_fpga_dev, s_spi_mutex, type);
 }
 
 #if !CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS
@@ -684,10 +698,10 @@ typedef struct {
     size_t uart_head, uart_count;
     size_t ctr_head, ctr_count;
     uint32_t last_dropped;       // FPGA cumulative dropped samples at the last frame
-    uint32_t drop_samples;       // FPGA drops not yet reported in an Overflow TLV
+    uint32_t drop_samples;       // FPGA drops not yet reported by a packet error flag
     uint32_t fpga_dropped_total; // FPGA record drops in this stream session (console diagnostics)
-    bool link_dropped;           // drops since the previous CAN SB frame (status byte1 bit1)
-    bool dio_link_dropped;       // drops since the previous DIO SB frame (0x33 flags bit2)
+    bool link_dropped;           // drops since the previous CAN packet
+    bool dio_link_dropped;       // drops since the previous DIO packet
     uint16_t uart_seq;           // Transport 0x04 sequence space (CAN uses s_frame_sequence)
     uint16_t dio_seq;            // Transport 0x02 sequence space
     uint32_t can_sent;
@@ -734,9 +748,9 @@ static size_t rec_output_max_len(void)
     return max;
 }
 
-// Overflow TLV value. With the can_frame_link_board gateware the frame header's
+// Pending loss count (reported as header error flags only). With the can_frame_link_board gateware the frame header's
 // `dropped` counts whole RECORDS of any type (README "What the ESP must handle"),
-// so drop_samples holds a record count despite its name and is reported as-is.
+// so drop_samples holds a record count despite its name and is kept internally; the wire carries only a loss flag.
 static uint16_t rec_overflow_value(void)
 {
     const uint32_t r = s_rec.drop_samples;
@@ -804,8 +818,8 @@ static void rec_ingest(const sb_fpga_link_frame_t *frame, bool resynced, bool lo
 typedef enum { REC_KIND_CAN, REC_KIND_UART, REC_KIND_CTR } rec_kind_t;
 
 // Returns false if the output refused a frame (records stay queued).
-// Order: CAN, then UART, then counter (DIO) frames. The DIO frame carries no
-// Overflow TLV, so pending drops are reported by the next CAN/UART frame.
+// Order: CAN, then UART, then counter (DIO) packets; captured bytes only.
+// Each encoder reports packet loss using the error bytes in the header.
 static bool rec_send_queued(void)
 {
     while (rec_queued() > 0) {
@@ -1046,7 +1060,7 @@ static void live_start(const sb_stream_output_t *output)
                  (unsigned)CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES,
                  (unsigned)CONFIG_SIGNALBENCH_FPGA_SPI_CLOCK_HZ,
                  (unsigned)CONFIG_SIGNALBENCH_FPGA_SPI_POLL_PERIOD_MS,
-                 CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS ? ", payload = CAN/UART/counter records -> CAN/UART/DIO TLVs" :
+                 CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS ? ", payload = CAN/UART/counter records -> CAN/UART/DIO values" :
                  (CONFIG_SIGNALBENCH_FPGA_SPI_CHECK_COUNTER ? ", checking the FPGA test counter" : ""));
     }
 }

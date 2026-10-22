@@ -2,7 +2,7 @@
 
 #include "signalbench_stream_frame.h"
 
-#define SB_SPI_FRAME_OVERHEAD (SB_STREAM_FRAME_HDR_LEN + 8u)
+#define SB_SPI_FRAME_OVERHEAD SB_STREAM_FRAME_HDR_LEN
 #define SB_SPI_FRAME_MAX_DATA_LEN (SB_STREAM_MAX_PAYLOAD - SB_SPI_FRAME_OVERHEAD)
 // FPGA samples are forwarded in chunks of at most this many bytes: even, so
 // a chunk never splits a 16-bit sample.

@@ -39,9 +39,8 @@ bool sb_frame_output_ready(const sb_stream_output_t *output)
 void sb_frame_reset(sb_frame_ctx_t *frame)
 {
     frame->len = SB_STREAM_FRAME_HDR_LEN;
-    frame->tlv_len = 0;
+    frame->value_len = 0;
     frame->flags = 0;
-    frame->user_tlv_count = 0;
     memset(frame->buf, 0, SB_STREAM_FRAME_HDR_LEN);
 }
 
@@ -52,32 +51,11 @@ void sb_frame_init(sb_frame_ctx_t *frame, sb_bus_type_t bus_type)
     sb_frame_reset(frame);
 }
 
-static bool append_tlv_raw(sb_frame_ctx_t *frame, uint8_t type, const uint8_t *value, uint8_t value_len)
-{
-    if (value_len > 0 && value == NULL) {
-        return false;
-    }
-    if ((frame->len + 2u + value_len) > SB_STREAM_MAX_PAYLOAD) {
-        ESP_LOGE("SB_FRAME", "TLV too large for frame, type=0x%02X len=%u", type, value_len);
-        return false;
-    }
-
-    frame->buf[frame->len++] = type;
-    frame->buf[frame->len++] = value_len;
-    if (value_len > 0 && value != NULL) {
-        memcpy(&frame->buf[frame->len], value, value_len);
-        frame->len += value_len;
-    }
-    frame->tlv_len += (size_t)(2u + value_len);
-    frame->user_tlv_count++;
-    return true;
-}
-
 bool sb_frame_send(sb_frame_ctx_t *frame, const sb_stream_output_t *output, uint32_t *frames_sent, const char *tag)
 {
     bool sent_ok;
 
-    if (frame->user_tlv_count == 0) {
+    if (frame->value_len == 0 && frame->flags == 0) {
         return true;
     }
     if (!sb_wire_write_header(frame->buf, frame->len, (uint8_t)frame->bus_type,
@@ -112,18 +90,22 @@ bool sb_frame_send(sb_frame_ctx_t *frame, const sb_stream_output_t *output, uint
     return sent_ok;
 }
 
-bool sb_frame_append_tlv(sb_frame_ctx_t *frame, uint8_t type, const uint8_t *value, uint8_t value_len,
-                         const sb_stream_output_t *output, uint32_t *frames_sent, const char *tag)
+bool sb_frame_append_values(sb_frame_ctx_t *frame, const uint8_t *value, size_t value_len,
+                            const sb_stream_output_t *output, uint32_t *frames_sent, const char *tag)
 {
-    if (type == SB_TLV_TRANSPORT_TYPE || (value_len > 0 && value == NULL)) {
+    if (frame == NULL || (value_len != 0 && value == NULL) ||
+        value_len > SB_STREAM_MAX_PAYLOAD - SB_STREAM_FRAME_HDR_LEN) {
         return false;
     }
-
-    if ((frame->len + 2u + value_len) > SB_STREAM_MAX_PAYLOAD) {
-        if (!sb_frame_send(frame, output, frames_sent, tag)) {
-            return false;
-        }
+    if (value_len == 0) {
+        return true;
     }
-
-    return append_tlv_raw(frame, type, value, value_len);
+    if (frame->len + value_len > SB_STREAM_MAX_PAYLOAD &&
+        !sb_frame_send(frame, output, frames_sent, tag)) {
+        return false;
+    }
+    memcpy(frame->buf + frame->len, value, value_len);
+    frame->len += value_len;
+    frame->value_len += value_len;
+    return true;
 }

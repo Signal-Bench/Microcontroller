@@ -38,7 +38,7 @@ def main(argv=None):
     rnd_u = random.Random(99)   # separate stream so UART traffic does not perturb CAN
 
     def rx(t, data):
-        lines.append({"t": round(t, 6), "ev": "rx", "hex": data.hex()})
+        lines.append({"t": round(t, 6), "ev": "rx", "hex": data.hex(), "packet_format": "legacy"})
 
     def ev(t, kind, detail=""):
         lines.append({"t": round(t, 6), "ev": kind, "detail": detail})

@@ -2,7 +2,7 @@
 
   python csv2replay.py RUN_DIR OUT.jsonl [--range 208.5:211.5 ...]
 
-Re-encodes every can.csv / uart.csv / battery.csv row (optionally only those whose elapsed_s is
+Re-encodes current values.csv packets or archived can.csv / uart.csv / battery.csv rows (optionally only those whose elapsed_s is
 inside one of the --range windows) back into SB frames, grouped as they arrived (same host
 time + sb_seq + transport for legacy frames, or packet_index for current packets).
 Byte-exact for everything the CSV
@@ -98,6 +98,17 @@ def main(argv=None):
                 grp_row(r, sb.TR_SYSTEM)["body"].append(
                     sb.tlv(sb.T_BATTERY, val))
     lines = []
+    path = os.path.join(a.run_dir, "values.csv")
+    if os.path.exists(path):
+        with open(path, newline="", encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                if not in_ranges(float(r["elapsed_s"]), ranges):
+                    continue
+                raw = sb.build_value_frame(int(r["protocol"]), bytes.fromhex(r["hex"]),
+                                           int(r["battery_pct"]) if r["battery_pct"] else 255,
+                                           int(r["fpga_errors"]), int(r["mcu_errors"]))
+                lines.append({"t": round(epoch(r["host_time"]), 6), "ev": "rx", "hex": raw.hex(),
+                              "packet_format": "status", "packet_index": int(r["packet_index"])})
     for (t, tr, seq, _), g in sorted(groups.items(), key=lambda kv: (kv[0][0], kv[0][3] or 0)):
         body = sb.tlv(sb.T_TRANSPORT, bytes([tr]))
         if g["overflow"]:
@@ -106,12 +117,13 @@ def main(argv=None):
         raw = sb.build_status_frame(body, *g["status"]) if g["status"] is not None else sb.build_frame(seq, body, g["flags"])
         lines.append({"t": round(t, 6), "ev": "rx", "hex": raw.hex(),
                       "packet_format": "status" if g["status"] is not None else "legacy"})
+    lines.sort(key=lambda row: (row["t"], row.get("packet_index", 0)))
     if lines:
         lines.insert(0, {"t": lines[0]["t"], "ev": "connect", "detail": f"csv2replay {os.path.basename(a.run_dir)}"})
     with open(a.out, "w", encoding="utf-8") as f:
         for ln in lines:
             f.write(json.dumps(ln) + "\n")
-    print(f"wrote {len(lines)} events ({len(groups)} SB frames) to {a.out}")
+    print(f"wrote {len(lines)} events ({max(0, len(lines) - 1)} SB frames) to {a.out}")
 
 
 if __name__ == "__main__":

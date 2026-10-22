@@ -19,7 +19,7 @@ def test_real_slice_headless(tmp_path):
     exp = json.load(open(os.path.join(FIX, "real_gm6020_slice.expected.json")))
     out = tmp_path / "runs"
     subprocess.run([sys.executable, os.path.join(HERE, "app.py"), "--replay",
-                    os.path.join(FIX, "real_gm6020_slice.jsonl"), "--no-gui", "--out", str(out)],
+                    os.path.join(FIX, "real_gm6020_slice.jsonl"), "--packet-format", "legacy", "--no-gui", "--out", str(out)],
                    check=True, capture_output=True, text=True)
     (run,) = glob.glob(str(out / "run_*_replay"))
     rows = list(csv.DictReader(open(os.path.join(run, "can.csv"), newline="")))
@@ -41,7 +41,7 @@ def test_real_slice_headless(tmp_path):
 
 def test_real_slice_id_stats(tmp_path):
     rp = os.path.join(FIX, "real_gm6020_slice.jsonl")
-    p = app.Pipeline(str(tmp_path / "r"), app.first_replay_time(rp), "t")
+    p = app.Pipeline(str(tmp_path / "r"), app.first_replay_time(rp), "t", "legacy")
     last = None
     for kind, t, payload in app.read_replay(rp):
         p.handle(kind, t, payload)

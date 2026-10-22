@@ -47,7 +47,6 @@ static void uart_stream_task(void *arg)
 
     while (1) {
         sb_frame_ctx_t frame;
-        uint32_t baud = SB_UART_BAUD_RATE;
         char payload[32];
         int payload_len;
 #if CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS
@@ -75,8 +74,7 @@ static void uart_stream_task(void *arg)
         }
 
         sb_frame_init(&frame, SB_BUS_UART);
-        (void)sb_frame_append_tlv(&frame, SB_TLV_UART_BAUD, (const uint8_t *)&baud, sizeof(baud), &s_output, &s_frames_sent, TAG);
-        (void)sb_frame_append_tlv(&frame, SB_TLV_UART_DATA, (const uint8_t *)payload, (uint8_t)payload_len, &s_output, &s_frames_sent, TAG);
+        (void)sb_frame_append_values(&frame, (const uint8_t *)payload, (uint8_t)payload_len, &s_output, &s_frames_sent, TAG);
         (void)sb_frame_send(&frame, &s_output, &s_frames_sent, TAG);
 
         s_frame_counter++;

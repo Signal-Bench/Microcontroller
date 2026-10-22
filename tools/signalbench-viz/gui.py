@@ -35,7 +35,7 @@ COLORS = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b", "#e3
 STATE_COLORS = {"CONNECTED": "#2e8b57", "SCANNING": "#b8860b", "CONNECTING": "#b8860b",
                 "RECONNECTING": "#b8860b", "NOT FOUND": "#b8860b", "DISCONNECTED": "#c0392b",
                 "BT ERROR": "#c0392b", "REPLAY": "#4169e1", "REPLAY DONE": "#4169e1"}
-PROTOCOLS = [("CAN", "CAN"), ("U0", sb.UART_CHANNELS[0]), ("U1", sb.UART_CHANNELS[1]),
+PROTOCOLS = [("VALUES", "Captured values"), ("CAN", "CAN (archive)"), ("U0", sb.UART_CHANNELS[0]), ("U1", sb.UART_CHANNELS[1]),
              ("U2", sb.UART_CHANNELS[2]), ("BAT", "Battery")]
 
 
@@ -659,6 +659,43 @@ class BatteryView:
         pp.finish()
 
 
+class ValuesView:
+    def __init__(self, master, gui):
+        self.frame = tk.Frame(master)
+        self.last_packet = -1
+        self.info = tk.Label(self.frame, font=("Consolas", 11), anchor="w")
+        self.info.pack(fill=tk.X, padx=8, pady=8)
+        area = tk.Frame(self.frame)
+        area.pack(fill=tk.BOTH, expand=True)
+        self.text = tk.Text(area, wrap=tk.NONE, font=("Consolas", 10), state=tk.DISABLED)
+        scroll = ttk.Scrollbar(area, orient=tk.VERTICAL, command=self.text.yview)
+        self.text.configure(yscrollcommand=scroll.set)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.text.pack(fill=tk.BOTH, expand=True)
+
+    def refresh(self, p, now):
+        if p.value_packet_count == self.last_packet:
+            return
+        self.last_packet = p.value_packet_count
+        self.info.configure(text=f"{p.value_bytes} captured bytes in {p.value_packet_count} packets")
+        lines = []
+        for t, fr in p.value_packets:
+            lines.append(f"+{t - p.t0:.3f}s  {fr.transport_name}  {len(fr.payload)} bytes  "
+                         f"battery={fr.battery_pct}  FPGA={fr.fpga_errors:02X} MCU={fr.mcu_errors:02X}")
+            for start in range(0, len(fr.payload), 16):
+                chunk = fr.payload[start:start + 16]
+                ascii_text = "".join(chr(b) if 0x20 <= b < 0x7F else "." for b in chunk)
+                lines.append(f"  {chunk.hex(' ').upper():47}  {ascii_text}")
+        self.text.configure(state=tk.NORMAL)
+        self.text.delete("1.0", tk.END)
+        self.text.insert(tk.END, "\n".join(lines))
+        self.text.see(tk.END)
+        self.text.configure(state=tk.DISABLED)
+
+    def snapshot(self, p):
+        return None
+
+
 # ============================================================================ main window
 
 class Gui:
@@ -689,7 +726,7 @@ class Gui:
         self.content = tk.Frame(body)
         self.content.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
-        self.views = {"CAN": CanView(self.content, self), "U0": UartView(self.content, self, 0),
+        self.views = {"VALUES": ValuesView(self.content, self), "CAN": CanView(self.content, self), "U0": UartView(self.content, self, 0),
                       "U1": UartView(self.content, self, 1), "U2": UartView(self.content, self, 2),
                       "BAT": BatteryView(self.content, self)}
         self.items = {}
@@ -712,7 +749,7 @@ class Gui:
                  bg="#f0f0f0", fg="#777", font=("Segoe UI", 8), justify=tk.LEFT).pack(
             side=tk.BOTTOM, anchor="w", padx=8, pady=8)
         self.current = None
-        self.select("CAN")
+        self.select("VALUES")
         self._after = self.root.after(TICK_MS, self.tick)
 
     def run(self):
@@ -747,6 +784,8 @@ class Gui:
             it["led"].itemconfigure("led", fill=color)
             it["stats"].configure(text=text)
 
+        set_item("VALUES", p.last_value_t is not None and now - p.last_value_t < 1.5,
+                 p.hdr_dropped, f"{p.value_bytes} B in {p.value_packet_count} packets")
         can_err = sum(v for k, v in p.err_counts.items() if k)
         set_item("CAN", p.last_can_t is not None and now - p.last_can_t < 1.5, can_err,
                  f"{p.fps.rate_at(el):>5} fr/s  {p.can_records:>9}\n"
@@ -780,6 +819,13 @@ class Gui:
                 capacity = "unavailable" if p.header_battery_pct is None else f"{p.header_battery_pct}%"
                 wire_status = (f"battery {capacity}   FPGA 0x{p.fpga_error_indicator:02X}   "
                                f"MCU 0x{p.mcu_error_indicator:02X}   ")
+                details = []
+                if p.fpga_error_indicator:
+                    details.append("FPGA: " + "; ".join(sb.decode_fpga_errors(p.fpga_error_indicator)))
+                if p.mcu_error_indicator:
+                    details.append("MCU: " + "; ".join(sb.decode_mcu_errors(p.mcu_error_indicator)))
+                if details:
+                    wire_status += " | ".join(details) + "   "
             self.info.config(text=f"elapsed {app.hms(now - p.t0)}   last packet {rx_age}   "
                                   f"{wire_status}logs: {p.run_dir}")
             self._picker(p, now)

@@ -149,61 +149,23 @@ static void read_cfg_snapshot(sb_i2c_cfg_t *cfg)
     portEXIT_CRITICAL(&s_lock);
 }
 
-static bool append_overflow_tlv_if_needed(sb_frame_ctx_t *frame, uint32_t *pending_dropped)
+static bool flush_pending_values(sb_frame_ctx_t *frame, uint8_t *pending_data,
+                                  size_t *pending_len, uint32_t *pending_dropped)
 {
-    if (*pending_dropped == 0) {
-        return true;
+    if (*pending_len > 0 && frame->len + *pending_len > SB_STREAM_MAX_PAYLOAD &&
+        !sb_frame_send(frame, &s_output, &s_stats.frames_sent, TAG)) {
+        return false;
     }
-
-    while (*pending_dropped > 0) {
-        uint16_t chunk = (*pending_dropped > 0xFFFFu) ? 0xFFFFu : (uint16_t)(*pending_dropped);
-        uint8_t value[2];
-
-        value[0] = (uint8_t)(chunk & 0xFF);
-        value[1] = (uint8_t)((chunk >> 8) & 0xFF);
-        frame->flags |= (SB_STREAM_FLAG_OVERFLOW | SB_STREAM_FLAG_DROPPED);
-        if (!sb_frame_append_tlv(frame, SB_TLV_OVERFLOW, value, sizeof(value), &s_output, &s_stats.frames_sent, TAG)) {
-            return false;
-        }
-        *pending_dropped -= chunk;
+    if (*pending_dropped != 0) {
+        frame->flags |= SB_STREAM_FLAG_OVERFLOW | SB_STREAM_FLAG_DROPPED;
+        *pending_dropped = 0;
     }
-
-    return true;
-}
-
-static bool flush_pending_data_tlv(sb_frame_ctx_t *frame, uint8_t *pending_data, size_t *pending_len,
-                                   uint32_t *pending_dropped)
-{
-    size_t offset = 0;
-
-    while (offset < *pending_len) {
-        uint8_t chunk_len = (uint8_t)((*pending_len - offset) > 255u ? 255u : (*pending_len - offset));
-
-        if (!append_overflow_tlv_if_needed(frame, pending_dropped)) {
-            return false;
-        }
-        if (!sb_frame_append_tlv(frame, SB_TLV_I2C_DATA, &pending_data[offset], chunk_len,
-                                 &s_output, &s_stats.frames_sent, TAG)) {
-            return false;
-        }
-        offset += chunk_len;
+    if (!sb_frame_append_values(frame, pending_data, *pending_len,
+                                &s_output, &s_stats.frames_sent, TAG)) {
+        return false;
     }
-
     *pending_len = 0;
     return true;
-}
-
-static bool append_simple_tlv(sb_frame_ctx_t *frame, uint8_t type, const uint8_t *value, uint8_t value_len,
-                              uint8_t *pending_data, size_t *pending_len, uint32_t *pending_dropped)
-{
-    if (!flush_pending_data_tlv(frame, pending_data, pending_len, pending_dropped)) {
-        return false;
-    }
-    if (!append_overflow_tlv_if_needed(frame, pending_dropped)) {
-        return false;
-    }
-
-    return sb_frame_append_tlv(frame, type, value, value_len, &s_output, &s_stats.frames_sent, TAG);
 }
 
 static void parse_compact_byte(compact_parser_t *parser, sb_frame_ctx_t *frame, uint8_t byte,
@@ -212,7 +174,7 @@ static void parse_compact_byte(compact_parser_t *parser, sb_frame_ctx_t *frame, 
     switch (parser->state) {
     case PARSER_WAIT_TOKEN:
         if (byte == SB_TOKEN_I2C_START) {
-            (void)append_simple_tlv(frame, SB_TLV_I2C_START, NULL, 0, pending_data, pending_len, pending_dropped);
+            (void)flush_pending_values(frame, pending_data, pending_len, pending_dropped);
             return;
         }
         if (byte == SB_TOKEN_I2C_ADDR) {
@@ -220,7 +182,7 @@ static void parse_compact_byte(compact_parser_t *parser, sb_frame_ctx_t *frame, 
             return;
         }
         if (byte == SB_TOKEN_I2C_STOP) {
-            (void)append_simple_tlv(frame, SB_TLV_I2C_STOP, NULL, 0, pending_data, pending_len, pending_dropped);
+            (void)flush_pending_values(frame, pending_data, pending_len, pending_dropped);
             (void)sb_frame_send(frame, &s_output, &s_stats.frames_sent, TAG);
             return;
         }
@@ -237,15 +199,15 @@ static void parse_compact_byte(compact_parser_t *parser, sb_frame_ctx_t *frame, 
         return;
 
     case PARSER_WAIT_ADDR:
-        (void)append_simple_tlv(frame, SB_TLV_I2C_ADDR, &byte, 1, pending_data, pending_len, pending_dropped);
+        (void)flush_pending_values(frame, pending_data, pending_len, pending_dropped);
         parser->state = PARSER_WAIT_TOKEN;
         return;
 
     case PARSER_WAIT_DATA:
-        if (*pending_len < 255u) {
+        if (*pending_len < SB_STREAM_MAX_PAYLOAD - SB_STREAM_FRAME_HDR_LEN) {
             pending_data[*pending_len] = byte;
             (*pending_len)++;
-        } else if (flush_pending_data_tlv(frame, pending_data, pending_len, pending_dropped)) {
+        } else if (flush_pending_values(frame, pending_data, pending_len, pending_dropped)) {
             pending_data[*pending_len] = byte;
             (*pending_len)++;
         }
@@ -311,7 +273,7 @@ static void stream_task(void *arg)
     compact_parser_t parser = {0};
     sb_frame_ctx_t frame;
     uint8_t read_buf[128];
-    uint8_t pending_data[255];
+    uint8_t pending_data[SB_STREAM_MAX_PAYLOAD - SB_STREAM_FRAME_HDR_LEN];
     size_t pending_len = 0;
     uint32_t pending_dropped = 0;
 #if CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS
@@ -350,9 +312,9 @@ static void stream_task(void *arg)
         now = xTaskGetTickCount();
 
         if (n == 0) {
-            if (frame.user_tlv_count > 0 && (now - last_rx) >= flush_idle) {
-                (void)flush_pending_data_tlv(&frame, pending_data, &pending_len, &pending_dropped);
-                (void)append_overflow_tlv_if_needed(&frame, &pending_dropped);
+            if ((frame.value_len > 0 || frame.flags != 0 || pending_len > 0 || pending_dropped > 0) &&
+                (now - last_rx) >= flush_idle) {
+                (void)flush_pending_values(&frame, pending_data, &pending_len, &pending_dropped);
                 (void)sb_frame_send(&frame, &s_output, &s_stats.frames_sent, TAG);
             }
             vTaskDelay(SB_MS_TO_TICKS_CEIL(5));
@@ -362,8 +324,7 @@ static void stream_task(void *arg)
                 parse_compact_byte(&parser, &frame, read_buf[i], pending_data, &pending_len, &pending_dropped);
             }
             if (frame.len >= (SB_STREAM_MAX_PAYLOAD - 8u)) {
-                (void)flush_pending_data_tlv(&frame, pending_data, &pending_len, &pending_dropped);
-                (void)append_overflow_tlv_if_needed(&frame, &pending_dropped);
+                (void)flush_pending_values(&frame, pending_data, &pending_len, &pending_dropped);
                 (void)sb_frame_send(&frame, &s_output, &s_stats.frames_sent, TAG);
             }
         }

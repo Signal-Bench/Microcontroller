@@ -6,7 +6,7 @@ firmware/integration/TRANSPORT_DECODING_REFERENCE.md.
 No I/O, no third-party imports. Every malformed input raises ParseError; nothing
 here may raise anything else on arbitrary bytes (the tests fuzz this).
 
-Current: battery percent | FPGA errors | MCU/app errors | Transport TLV + TLVs.
+Current: battery percent | FPGA errors | MCU errors | protocol | value byte length | captured bytes.
 V1: 53 42 | 01 | flags | seq LE16 | tlv_len LE16 | Transport TLV + TLVs.
 V2: 53 42 | 02 | transport/flags | seq LE16 | tlv_len u8 | TLVs.
 V2 metadata: transport in bits 0..4, overflow bit 5, dropped bit 6, bit 7 reserved.
@@ -24,6 +24,7 @@ HEADER_LEN = 7
 LEGACY_HEADER_LEN = 8
 MAX_FRAME_LEN = 244
 STATUS_PREFIX_LEN = 3
+STATUS_HEADER_LEN = 5
 
 # Header flags
 HDR_OVERFLOW = 0x01
@@ -50,8 +51,43 @@ UART_ST_FRAMING, UART_ST_BREAK, UART_ST_DROPPED = 0x01, 0x02, 0x04
 
 # Transport enum
 TR_I2C, TR_SPI, TR_DIO, TR_CAN, TR_UART, TR_SYSTEM = 0x00, 0x01, 0x02, 0x03, 0x04, 0x10
+TR_NONE = 0xFF
+MCU_ERROR_NO_PROTOCOL = 0xFF
+NO_PROTOCOL_MESSAGE = "no data type protocol received"
+FPGA_ERROR_NAMES = {
+    0x01: "bad SPI-link sync",
+    0x02: "invalid SPI-link length",
+    0x04: "SPI-link CRC mismatch",
+    0x08: "bad control block or rejected acknowledgement",
+    0x10: "FPGA dropped samples or records",
+    0x20: "link resync or unexplained stream gap",
+    0x40: "capture error (CAN error, UART framing error or break)",
+    0x80: "FPGA/link status not available",
+}
+MCU_ERROR_NAMES = {
+    0x01: "ESP SPI-driver error",
+    0x02: "record-parser resync or queue overrun",
+    0x04: "capture records discarded before BLE delivery",
+    0x08: "BLE notify call failed",
+    0x10: "battery gauge invalid",
+    0x20: "I/O expander unreadable or charger fault",
+    0x40: "packet reports overflow or dropped data",
+    0x80: "reserved MCU error bit 0x80",
+}
+
+
+def decode_fpga_errors(value: int) -> List[str]:
+    return [name for mask, name in FPGA_ERROR_NAMES.items() if value & mask]
+
+
+def decode_mcu_errors(value: int) -> List[str]:
+    if value == MCU_ERROR_NO_PROTOCOL:
+        return [NO_PROTOCOL_MESSAGE]
+    return [name for mask, name in MCU_ERROR_NAMES.items() if value & mask]
+
+
 TRANSPORT_NAMES = {TR_I2C: "I2C", TR_SPI: "SPI", TR_DIO: "DIO", TR_CAN: "CAN", TR_UART: "UART",
-                   TR_SYSTEM: "SYSTEM"}
+                   TR_SYSTEM: "SYSTEM", TR_NONE: "No protocol"}
 
 ERR_NAMES = {0: "none", 1: "stuff", 2: "crc", 3: "form", 4: "ack", 5: "unattributed",
              6: "stuck-dominant", 7: "err7"}
@@ -178,6 +214,7 @@ class Frame:
     overflow: int = 0
     unknown_tlvs: List[Tuple[int, bytes]] = field(default_factory=list)
     raw: bytes = b""
+    payload: bytes = b""             # current format: captured bytes only
     battery_pct: Optional[int] = None
     fpga_errors: int = 0
     mcu_errors: int = 0
@@ -186,6 +223,12 @@ class Frame:
     @property
     def transport_name(self) -> str:
         return TRANSPORT_NAMES.get(self.transport, f"0x{self.transport:02X}")
+
+    @property
+    def mcu_error_message(self) -> Optional[str]:
+        if self.wire_format != "status":
+            return None
+        return "; ".join(decode_mcu_errors(self.mcu_errors)) or None
 
 
 def _none_if(v: int, sentinel: int) -> Optional[int]:
@@ -346,7 +389,7 @@ def _header(data: bytes):
 
 
 def parse_frame(data: bytes, *, packet_format: str = "auto") -> Frame:
-    """Parse a status-prefix notification or an archived v1/v2 frame.
+    """Parse captured values with their status header or an archived v1/v2 frame.
 
     Live callers select status explicitly: without magic/version a valid status
     prefix can resemble an old header. Auto replay refuses ambiguous packets.
@@ -360,9 +403,11 @@ def parse_frame(data: bytes, *, packet_format: str = "auto") -> Frame:
     if packet_format == "auto" and data[:2] == MAGIC:
         try:
             legacy = parse_frame(data, packet_format="legacy")
-        except ParseError:
-            if data[3:5] != b"\x01\x01":
-                return parse_frame(data, packet_format="legacy")
+        except ParseError as legacy_error:
+            try:
+                return parse_frame(data, packet_format="status")
+            except ParseError:
+                raise legacy_error
         else:
             try:
                 parse_frame(data, packet_format="status")
@@ -371,15 +416,22 @@ def parse_frame(data: bytes, *, packet_format: str = "auto") -> Frame:
             raise ParseError("ambiguous packet; select status or legacy format")
     is_status = packet_format != "legacy"
     if is_status:
-        if len(data) < 6:
+        if len(data) < STATUS_HEADER_LEN:
             raise ParseError(f"short status packet: {len(data)} bytes")
         if len(data) > MAX_FRAME_LEN:
             raise ParseError("status packet exceeds 244 bytes")
         if data[0] > 100 and data[0] != 0xFF:
             raise ParseError("battery percentage must be 0..100 or FF")
-        if data[3:5] != b"\x01\x01":
-            raise ParseError("status packet must start with Transport TLV")
-        header_len, flags, seq, transport = STATUS_PREFIX_LEN, 0, None, None
+        if data[4] != len(data) - STATUS_HEADER_LEN:
+            raise ParseError(f"length mismatch: have {len(data) - STATUS_HEADER_LEN} value bytes, header says {data[4]}")
+        frame = Frame(flags=0, seq=None, transport=data[3], raw=data,
+                      payload=data[STATUS_HEADER_LEN:], wire_format="status",
+                      battery_pct=_none_if(data[0], 0xFF), fpga_errors=data[1], mcu_errors=data[2])
+        if frame.transport == TR_NONE and (frame.payload or frame.mcu_errors != MCU_ERROR_NO_PROTOCOL):
+            raise ParseError("unselected protocol requires MCU FF and no value bytes")
+        if frame.mcu_errors != MCU_ERROR_NO_PROTOCOL and frame.mcu_errors & 0x40:
+            frame.flags |= HDR_DROPPED
+        return frame
     else:
         header_len, tlv_len, flags, seq, transport = _header(data)
         if len(data) != header_len + tlv_len:
@@ -397,20 +449,12 @@ def parse_frame(data: bytes, *, packet_format: str = "auto") -> Frame:
     elif tr:
         raise ParseError("Transport TLV is forbidden in v2")
     frame = Frame(flags=flags, seq=seq, transport=transport, raw=data)
-    if is_status:
-        frame.battery_pct = _none_if(data[0], 0xFF)
-        frame.fpga_errors, frame.mcu_errors = data[1:3]
-        frame.wire_format = "status"
-        if frame.mcu_errors & 0x40:
-            frame.flags |= HDR_DROPPED
     known = KNOWN_FOR.get(frame.transport, {T_TRANSPORT, T_OVERFLOW})
     for t, v in tlvs:
         if t == T_OVERFLOW:
             if len(v) != 2:
                 raise ParseError(f"Overflow TLV len {len(v)} != 2")
             frame.overflow += v[0] | v[1] << 8
-            if is_status and frame.overflow:
-                frame.flags |= HDR_OVERFLOW | HDR_DROPPED
         elif t not in known:
             frame.unknown_tlvs.append((t, v))
     if frame.transport == TR_CAN:
@@ -421,10 +465,6 @@ def parse_frame(data: bytes, *, packet_format: str = "auto") -> Frame:
         bats = [v for t, v in tlvs if t == T_BATTERY]
         if bats:
             frame.battery = parse_battery(bats[-1])
-    if is_status and (any(r.rec_dropped or r.link_dropped for r in frame.can) or
-                      any(r.dropped for r in frame.uart) or
-                      any(t == 0x33 and len(v) == 10 and v[9] & 6 for t, v in tlvs)):
-        frame.flags |= HDR_DROPPED
     return frame
 
 
@@ -456,14 +496,13 @@ def split_packet(data: bytes, *, packet_format: str = "auto") -> Tuple[List[Fram
         return _split_legacy_packet(data)
     if packet_format == "auto" and data[:2] == MAGIC:
         legacy, errors = _split_legacy_packet(data)
-        if legacy and not errors:
-            try:
-                parse_frame(data, packet_format="status")
-            except ParseError:
-                return legacy, errors
-            return [], ["ambiguous packet; select status or legacy format"]
-        if data[3:5] != b"\x01\x01":
+        try:
+            current = parse_frame(data, packet_format="status")
+        except ParseError:
             return legacy, errors
+        if legacy and not errors:
+            return [], ["ambiguous packet; select status or legacy format"]
+        return [current], []
     try:
         return [parse_frame(data, packet_format=packet_format)], []
     except ParseError as e:
@@ -477,12 +516,33 @@ def tlv(t: int, value: bytes) -> bytes:
     return bytes([t, len(value)]) + value
 
 
-def build_status_frame(tlvs: bytes, battery_pct: int = 0xFF, fpga_errors: int = 0,
-                       mcu_errors: int = 0) -> bytes:
-    """Current wire layout: three status bytes followed directly by existing TLVs."""
-    raw = bytes([battery_pct, fpga_errors, mcu_errors]) + tlvs
+def build_value_frame(protocol: int, values: bytes = b"", battery_pct: int = 0xFF,
+                      fpga_errors: int = 0, mcu_errors: int = 0) -> bytes:
+    """Build the current packet: five-byte header followed by opaque captured bytes."""
+    values = bytes(values)
+    if len(values) > MAX_FRAME_LEN - STATUS_HEADER_LEN:
+        raise ValueError("status packet exceeds 244 bytes")
+    if protocol == TR_NONE:
+        mcu_errors = MCU_ERROR_NO_PROTOCOL
+    raw = bytes([battery_pct, fpga_errors, mcu_errors, protocol, len(values)]) + values
     parse_frame(raw, packet_format="status")
     return raw
+
+
+def build_status_frame(tlvs: bytes, battery_pct: int = 0xFF, fpga_errors: int = 0,
+                       mcu_errors: int = 0) -> bytes:
+    """Convert old metadata CSV records into current values-only packets.
+
+    Archived v1/v2 packets should use build_frame to preserve their metadata.
+    """
+    fields = iter_tlvs(tlvs)
+    transports = [v for t, v in fields if t == T_TRANSPORT]
+    if len(transports) != 1 or len(transports[0]) != 1:
+        raise ValueError("status frame requires one protocol value")
+    protocol = transports[0][0]
+    data_type = {0: 0x12, 1: 0x22, 2: 0x31, TR_CAN: T_CAN_DATA, TR_UART: T_UART_DATA}.get(protocol)
+    body = b"".join(v for t, v in fields if t == data_type)
+    return build_value_frame(protocol, body, battery_pct, fpga_errors, mcu_errors)
 
 
 def build_frame(seq: int, tlvs: bytes, flags: int = 0, *, version: int = 1) -> bytes:

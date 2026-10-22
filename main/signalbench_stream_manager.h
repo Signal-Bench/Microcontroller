@@ -10,5 +10,6 @@ esp_err_t sb_stream_manager_select(sb_bus_type_t type);
 sb_bus_type_t sb_stream_manager_get_active(void);
 const char *sb_stream_manager_get_active_name(void);
 esp_err_t sb_stream_manager_set_fpga_protocol(sb_bus_type_t type);
+// Last successfully transmitted request; the FPGA does not confirm its mode.
 sb_bus_type_t sb_stream_manager_get_fpga_protocol(void);
 void sb_stream_manager_set_enable(bool enable);

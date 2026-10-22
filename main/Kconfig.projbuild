@@ -38,7 +38,7 @@ menu "SignalBench FPGA SPI Live Bring-up"
         help
             Compatibility option for older line-decoder bring-up builds.
             The live BLE path now preserves binary FPGA SPI packets and wraps
-            them in SignalBench TLV frames for the mobile app. Use raw hex
+            them in SignalBench packets with a five-byte header and captured values for the mobile app. Use raw hex
             console output or raw hex mirroring to inspect received SPI bytes.
 
     config SIGNALBENCH_FPGA_SPI_CLOCK_HZ
@@ -74,20 +74,20 @@ menu "SignalBench FPGA SPI Live Bring-up"
             What the u16 samples of the framed FPGA link carry.
 
         config SIGNALBENCH_FPGA_PAYLOAD_RAW
-            bool "Raw samples, forwarded as SPI Data TLVs (spi_frame_stream test counter)"
+            bool "Raw samples, forwarded as SPI captured values (spi_frame_stream test counter)"
 
         config SIGNALBENCH_FPGA_PAYLOAD_RECORDS
-            bool "Sniffer records (CAN 20 B + UART 8 B + counter 12 B), decoded into CAN / UART / DIO TLVs"
+            bool "Sniffer records (CAN 20 B + UART 8 B + counter 12 B), decoded into CAN / UART / DIO captured values"
             help
                 validation/battery_can_chain/CONTRACT.md sections 1, 2, 4, 5, 7.
-                Edge-counter records (0xE7 ... 0x7E, P1.10) become TLV 0x33 in
-                Transport 0x02 (DIO) SB frames.
-                CAN records (0xAA ... 0x55) become record groups in Transport
-                0x03 SB frames; UART records (0xC5 ... 0x5A) become run groups
-                in Transport 0x04 SB frames; as many groups per BLE packet as
-                the MTU allows. Alignment is length-by-marker; misaligned data
-                is resynchronised. FPGA buffer drops are reported in an
-                Overflow TLV. The test-counter check is forced off.
+                Edge-counter records (0xE7 ... 0x7E, P1.10) become digital
+                level samples in protocol 0x02 (DIO). CAN records (0xAA ...
+                0x55) contribute only their data fields to protocol 0x03;
+                UART records (0xC5 ... 0x5A) contribute only received bytes
+                to protocol 0x04. No IDs, channels, baud, timestamps or inner
+                TLV tags are sent. Alignment is length-by-marker; misaligned
+                input is resynchronised. Loss/errors use the header error
+                bytes. The test-counter check is forced off.
     endchoice
 
     config SIGNALBENCH_FPGA_UART0_BAUD
@@ -96,9 +96,9 @@ menu "SignalBench FPGA SPI Live Bring-up"
         range 300 1000000
         default 9600
         help
-            Sent as TLV 0x50 in every channel-0 run group and used for the
-            run-break gap rule (> 10 idle byte times). The FPGA decodes at its
-            own build-time baud; this value only labels and splits the data.
+            Retained for configuration compatibility. The FPGA decodes at its
+            own build-time baud. The current values-only BLE format omits baud
+            and channel metadata; this value does not affect capture decoding.
 
     config SIGNALBENCH_FPGA_UART1_BAUD
         int "UART channel 1 baud (RS-232 TX_IN, P1.8) - must match FPGA UART1_BAUD"
@@ -119,8 +119,8 @@ menu "SignalBench FPGA SPI Live Bring-up"
         default 115200
         help
             Probe UART, P1.9 (PROBE1 -> U19 -> FPGA pin 32), CONTRACT.md 7.1.
-            Must match the FPGA build's UART3_BAUD. Sent as TLV 0x50 in every
-            channel-3 run group (0x52 = 3) and used for the run-break gap rule.
+            Retained for compatibility. The FPGA sets the capture baud; this
+            field is not transmitted in the current values-only BLE format.
 
     choice SIGNALBENCH_FPGA_SPI_PIN_PROFILE
         prompt "FPGA SPI pin profile"
@@ -219,11 +219,11 @@ menu "SignalBench FPGA SPI Live Bring-up"
             is running.
 
         config SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_DECODED
-            bool "TLV BLE stream"
+            bool "Captured-values BLE stream"
             help
                 Clock raw data from the FPGA and wrap each read in a complete
                 SignalBench frame. Preserve all bytes, including 00, FF, CR,
-                LF, and periods. No READ, ready, or mode commands are sent.
+                LF, and periods. App selectors use a separate one-byte MOSI transfer.
 
         config SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX
             bool "Raw SPI RX bytes as hex"
@@ -243,7 +243,7 @@ menu "SignalBench FPGA SPI Live Bring-up"
         depends on SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_DECODED
         default n
         help
-            When enabled, TLV BLE stream mode still sends full SignalBench
+            When enabled, captured-values BLE stream mode still sends full SignalBench
             frames to the mobile app, and each SPI read is also printed to the
             console as raw hexadecimal RX bytes for bring-up/debugging.
 
@@ -252,8 +252,8 @@ menu "SignalBench FPGA SPI Live Bring-up"
         depends on SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX || SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_BINARY
         default y
         help
-            Compatibility setting only. Raw streaming never sends control
-            commands, regardless of console output mode or this setting.
+            Compatibility setting only. This option does not change framed read/ACK traffic or the
+            separate app selector transactions.
 
     config SIGNALBENCH_FPGA_SPI_PARTIAL_LINE_FLUSH_MS
         int "Deprecated: partial line idle flush in milliseconds"
@@ -262,7 +262,7 @@ menu "SignalBench FPGA SPI Live Bring-up"
         default 100
         help
             Compatibility setting for older ASCII line-decoder builds. The
-            live BLE path now emits one TLV-packaged raw payload per SPI read.
+            live BLE path now emits raw captured values behind the five-byte BLE header.
 
     config SIGNALBENCH_FPGA_SPI_MAX_LINE_LEN
         int "Deprecated: maximum decoded FPGA SPI line length"

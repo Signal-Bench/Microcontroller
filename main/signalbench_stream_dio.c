@@ -45,7 +45,6 @@ static void dio_stream_task(void *arg)
         sb_frame_ctx_t frame;
         uint8_t channel_mask = (uint8_t)(1u << (s_frame_counter % 8u));
         uint8_t state = (uint8_t)((s_frame_counter & 0x01u) == 0u ? channel_mask : (uint8_t)(~channel_mask));
-        uint8_t pattern[4];
 #if CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS
         TickType_t now;
 #endif
@@ -60,15 +59,9 @@ static void dio_stream_task(void *arg)
             continue;
         }
 
-        pattern[0] = state;
-        pattern[1] = (uint8_t)(state ^ 0xFFu);
-        pattern[2] = (uint8_t)(s_frame_counter & 0xFFu);
-        pattern[3] = (uint8_t)((s_frame_counter >> 8) & 0xFFu);
 
         sb_frame_init(&frame, SB_BUS_DIO);
-        (void)sb_frame_append_tlv(&frame, SB_TLV_DIO_CHANNEL_MASK, &channel_mask, sizeof(channel_mask), &s_output, &s_frames_sent, TAG);
-        (void)sb_frame_append_tlv(&frame, SB_TLV_DIO_STATE, &state, sizeof(state), &s_output, &s_frames_sent, TAG);
-        (void)sb_frame_append_tlv(&frame, SB_TLV_DIO_PATTERN, pattern, sizeof(pattern), &s_output, &s_frames_sent, TAG);
+        (void)sb_frame_append_values(&frame, &state, sizeof(state), &s_output, &s_frames_sent, TAG);
         (void)sb_frame_send(&frame, &s_output, &s_frames_sent, TAG);
 
         s_frame_counter++;

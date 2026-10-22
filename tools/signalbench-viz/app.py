@@ -281,6 +281,7 @@ class Pipeline:
     UART_COLS = ["host_time", "elapsed_s", "sb_seq", "chan", "chan_label", "ts_us", "ts_us_unwrapped",
                  "nbytes", "hex", "ascii",
                  "status", "framing_err", "break", "dropped", "baud"]
+    VALUE_COLS = ["host_time", "elapsed_s", "protocol", "nbytes", "hex", "ascii"]
     EVENT_COLS = ["host_time", "elapsed_s", "event", "detail"]
     STATUS_COLS = ["packet_index", "battery_pct", "fpga_errors", "mcu_errors"]
 
@@ -301,6 +302,10 @@ class Pipeline:
         self.bat_w = self._open("battery.csv", self.BATTERY_COLS + self.STATUS_COLS)
         self.can_w = self._open("can.csv", self.CAN_COLS + self.STATUS_COLS)
         self.uart_w = self._open("uart.csv", self.UART_COLS + self.STATUS_COLS)
+        self.values_w = self._open("values.csv", self.VALUE_COLS + self.STATUS_COLS)
+        self.value_packets = collections.deque(maxlen=200)
+        self.value_packet_count = self.value_bytes = 0
+        self.last_value_t = None
         self.ev_w = self._open("events.csv", self.EVENT_COLS)
 
         self.state = "IDLE"
@@ -460,7 +465,10 @@ class Pipeline:
             status = (fr.battery_pct, fr.fpga_errors, fr.mcu_errors)
             self._status_row = [self.packet_index, *status]
             if status != self._last_wire_status:
-                self.event(t, "packet_status", f"battery={fr.battery_pct} FPGA=0x{fr.fpga_errors:02X} MCU=0x{fr.mcu_errors:02X}")
+                detail = f" ({fr.mcu_error_message})" if fr.mcu_error_message else ""
+                fpga_detail = "; ".join(sb.decode_fpga_errors(fr.fpga_errors))
+                fpga_detail = f" ({fpga_detail})" if fpga_detail else ""
+                self.event(t, "packet_status", f"battery={fr.battery_pct} FPGA=0x{fr.fpga_errors:02X}{fpga_detail} MCU=0x{fr.mcu_errors:02X}{detail}")
                 self._last_wire_status = status
         if fr.flags & sb.HDR_OVERFLOW:
             self.hdr_overflow += 1
@@ -477,6 +485,19 @@ class Pipeline:
             self._last_seq[fr.transport] = fr.seq
         self.unknown_tlvs += len(fr.unknown_tlvs)
         self.overflow_total += fr.overflow
+        if fr.wire_format == "status":
+            self.value_packet_count += 1
+            self.value_bytes += len(fr.payload)
+            self.last_value_t = t
+            self.value_packets.append((t, fr))
+            text = "".join(chr(b) if 0x20 <= b < 0x7F else "." for b in fr.payload)
+            self._row(self.values_w, [self.iso(t), self.el(t), fr.transport, len(fr.payload),
+                                      fr.payload.hex(" ").upper(), text])
+            if fr.transport == sb.TR_CAN:
+                self.can_frames_sb += 1
+            elif fr.transport == sb.TR_UART:
+                self.uart_frames_sb += 1
+            return
         if fr.transport == sb.TR_CAN:
             self.can_frames_sb += 1
             # link-dropped is stamped on every group of the frame (firmware sb_can_encode_frame),
@@ -632,6 +653,7 @@ class Pipeline:
             runtime_hms=hms((end - start) if (start and end) else None),
             device_uptime_at_socf_hms=hms(self.socf_bat.uptime_ms / 1000) if self.socf_bat else "n/a",
             start=bat(self.first_bat), end=bat(self.last_bat),
+            value_packets=self.value_packet_count, value_bytes=self.value_bytes,
             battery_frames=self.battery_frames, can_records=self.can_records,
             can_sb_frames=self.can_frames_sb, can_ids=len(self.ids),
             can_other_id_records=self.other_id_records,
@@ -668,6 +690,7 @@ class Pipeline:
             f"Device uptime@SOCF : {s['device_uptime_at_socf_hms']}",
             f"Start              : {b(s['start'])}",
             f"End                : {b(s['end'])}",
+            f"Captured values    : {s['value_bytes']} bytes in {s['value_packets']} packets",
             f"Battery frames     : {s['battery_frames']}",
             f"CAN records        : {s['can_records']} in {s['can_sb_frames']} SB frames",
             f"CAN errors         : {s['err_counts']}",
@@ -957,7 +980,7 @@ def main(argv=None):
                 if now - last_print > 10:
                     last_print = now
                     b = pipe.last_bat[1] if pipe.last_bat else None
-                    print(f"[{hms(now - pipe.t0)}] {pipe.state} CAN={pipe.can_records} "
+                    print(f"[{hms(now - pipe.t0)}] {pipe.state} values={pipe.value_bytes}B/{pipe.value_packet_count}pkt CAN={pipe.can_records} "
                           f"({pipe.current_fps(now)}/s) bat={pipe.battery_frames} "
                           f"vbat={b.vbat_mV if b else '-'} soc={b.soc_pct if b else '-'} "
                           f"errs={dict(pipe.err_counts)} perr={pipe.parse_errors} uartB="

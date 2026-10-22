@@ -15,6 +15,9 @@ It uses ESP32's Bluetooth controller and Bluedroid host stack.
 
 App-side frame decoding reference:
 
+- See [docs/STATUS_TLV_PACKET_FORMAT.md](docs/STATUS_TLV_PACKET_FORMAT.md) for the current five-byte header and captured-data-only payload.
+
+- See [docs/BLE_CONTROL_PROTOCOL.md](docs/BLE_CONTROL_PROTOCOL.md) for app-to-FPGA protocol selection over BLE and MOSI while streaming.
 - See [TRANSPORT_DECODING_REFERENCE.md](C:/Users/Jason/SignalBench/TRANSPORT_DECODING_REFERENCE.md) for the byte-level transport packet format and worked decoding examples.
 - See [main/fpga_spi_live/README.md](C:/Users/Jason/SignalBench/main/fpga_spi_live/README.md) for the live FPGA SPI bring-up path used by the SPI transport.
 

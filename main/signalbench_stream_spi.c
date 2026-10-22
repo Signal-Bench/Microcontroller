@@ -61,8 +61,6 @@ static void spi_stream_task(void *arg)
 
     while (1) {
         sb_frame_ctx_t frame;
-        uint8_t chip_select = (uint8_t)(s_frame_counter & 0x01u);
-        uint8_t mode = (uint8_t)(s_frame_counter & 0x03u);
         uint8_t payload[SB_SPI_PAYLOAD_LEN];
         size_t i;
 #if CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS
@@ -84,9 +82,7 @@ static void spi_stream_task(void *arg)
         }
 
         sb_frame_init(&frame, SB_BUS_SPI);
-        (void)sb_frame_append_tlv(&frame, SB_TLV_SPI_CHIP_SELECT, &chip_select, sizeof(chip_select), &s_output, &s_frames_sent, TAG);
-        (void)sb_frame_append_tlv(&frame, SB_TLV_SPI_MODE, &mode, sizeof(mode), &s_output, &s_frames_sent, TAG);
-        (void)sb_frame_append_tlv(&frame, SB_TLV_SPI_DATA, payload, sizeof(payload), &s_output, &s_frames_sent, TAG);
+        (void)sb_frame_append_values(&frame, payload, sizeof(payload), &s_output, &s_frames_sent, TAG);
         (void)sb_frame_send(&frame, &s_output, &s_frames_sent, TAG);
 
         s_frame_counter++;

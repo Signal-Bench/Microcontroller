@@ -2,14 +2,21 @@
 
 This document is the byte-level decoding reference for the app side.
 
-**Current firmware emits three status bytes followed directly by TLVs.** See
-[STATUS_TLV_PACKET_FORMAT.md](docs/STATUS_TLV_PACKET_FORMAT.md) for battery
-percentage, FPGA/MCU error bits, and current packet sizes. Transport Type is the
-first TLV. There is no magic, version, sequence, or total-length field. Payload
-TLV values are unchanged. Standalone battery/link-statistics test packets are
-retired; live battery capacity is carried only in the three-byte status prefix.
-The visualizer also reads archived v1 and
-[v2](docs/SB_V2_PACKET_FORMAT.md) captures.
+**Current firmware emits a five-byte header and captured values only:**
+`[battery] [FPGA errors] [MCU errors] [protocol] [value length] [captured bytes...]`.
+See [STATUS_TLV_PACKET_FORMAT.md](docs/STATUS_TLV_PACKET_FORMAT.md) for exact
+layout, error codes, examples and data packing. Byte 4 counts only bytes starting
+at byte 5. The body contains no inner TLV type/length bytes or record metadata.
+CAN IDs, UART channel/baud, timestamps and SPI settings are omitted.
+
+Before selection: `[battery] [FPGA errors] FF FF 00`, with no following values.
+MCU `FF` means "no data type protocol received" and is a whole-byte sentinel.
+This repeats once per second while subscribed until a valid selector is sent on
+MOSI. See [BLE_CONTROL_PROTOCOL.md](docs/BLE_CONTROL_PROTOCOL.md).
+
+The visualizer displays/logs current raw values and also reads archived v1/v2
+captures. All TLV tables below are **historical**, including their IDs, settings
+and timestamps; current firmware does not send those fields.
 
 The header tables and wire examples below describe **version 1 captures**.
 They are retained for replay and compatibility. A version 1 frame has:

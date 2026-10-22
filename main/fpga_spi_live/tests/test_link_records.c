@@ -111,305 +111,79 @@ static void test_decode(void)
 // CAN SB frame encoder
 // ---------------------------------------------------------------------------
 
-static void test_can_encode_std(void)
-{
-    const sb_can_record_t r = can_rec(REC_CAN_STD);
-    uint8_t out[244];
-    size_t packed = 99;
-    static const uint8_t exp[] = {
-        0xFF, 0x00, 0x00, 0x01, 0x01, 0x03,   // battery %, FPGA errors, MCU errors, Transport TLV
-        0x40, 0x04, 0x23, 0x01, 0x00, 0x00,               // ID 0x123 LE
-        0x41, 0x01, 0x08,                                 // DLC 8
-        0x42, 0x08, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
-        0x43, 0x02, 0x18, 0x00,                           // status: flags 0x18, no drops
-        0x44, 0x04, 0x45, 0x23, 0x01, 0x00,               // ts 0x00012345 LE
-    };
-    const size_t len = sb_can_encode_frame(out, sizeof(out), 7, &r, 1, 0, false, &packed);
-    check_bytes("CAN std DLC8", out, len, exp, sizeof(exp));
-    CHECK(packed == 1);
-}
-
-static void test_can_encode_ext_dlc0_dropped(void)
-{
-    const sb_can_record_t r = can_rec(REC_CAN_EXT_DLC0);
-    uint8_t out[244];
-    size_t packed = 0;
-    static const uint8_t exp[] = {
-        0xFF, 0x10, 0x00, 0x01, 0x01, 0x03,   // battery %, FPGA errors, MCU errors, Transport TLV
-        0x03, 0x02, 0x03, 0x00,                           // Overflow: 3 records
-        0x40, 0x04, 0xF0, 0xDE, 0xBC, 0x1A,               // ID 0x1ABCDEF0 LE
-        0x41, 0x01, 0x00,                                 // DLC 0, no 0x42
-        0x43, 0x02, 0x98, 0x03,                           // flags 0x98; rec dropped | link dropped
-        0x44, 0x04, 0xEF, 0xBE, 0xAD, 0xDE,
-    };
-    const size_t len = sb_can_encode_frame(out, sizeof(out), 0x1234, &r, 1, 3, true, &packed);
-    check_bytes("CAN ext DLC0 dropped+overflow", out, len, exp, sizeof(exp));
-    CHECK(packed == 1);
-}
-
-static void test_can_encode_rtr_and_dlc15(void)
-{
-    uint8_t raw[20];
-    uint8_t out[244];
-    size_t packed = 0;
-
-    // RTR, DLC 4: DLC TLV says 4, data TLV omitted.
-    memcpy(raw, REC_CAN_STD, 20);
-    raw[1] = 0x58;            // rtr | ack_ok | crc_ok
-    raw[6] = 0x04;
-    sb_can_record_t r = can_rec(raw);
-    static const uint8_t exp_rtr[] = {
-        0xFF, 0x00, 0x00, 0x01, 0x01, 0x03,   // battery %, FPGA errors, MCU errors, Transport TLV
-        0x40, 0x04, 0x23, 0x01, 0x00, 0x00,
-        0x41, 0x01, 0x04,
-        0x43, 0x02, 0x58, 0x00,
-        0x44, 0x04, 0x45, 0x23, 0x01, 0x00,
-    };
-    size_t len = sb_can_encode_frame(out, sizeof(out), 0, &r, 1, 0, false, &packed);
-    check_bytes("CAN RTR", out, len, exp_rtr, sizeof(exp_rtr));
-
-    // DLC 15 (classic CAN: 8 bytes) -> DLC TLV 8, 8 data bytes.
-    memcpy(raw, REC_CAN_STD, 20);
-    raw[6] = 0x0F;
-    r = can_rec(raw);
-    len = sb_can_encode_frame(out, sizeof(out), 0, &r, 1, 0, false, &packed);
-    CHECK(len == 35u && out[14] == 0x08u && out[15] == 0x42u && out[16] == 0x08u);
-}
-
-static void test_can_packing(void)
-{
-    sb_can_record_t recs[20];
-    uint8_t out[300];
-    size_t packed = 0;
-
-    for (int i = 0; i < 20; i++) {
-        recs[i] = can_rec(REC_CAN_STD);
-        recs[i].id = (uint32_t)i;
-    }
-    // MTU 247 -> 244-byte packets: 6 + 8 x 29 = 238.
-    size_t len = sb_can_encode_frame(out, 244, 1, recs, 20, 0, false, &packed);
-    CHECK(packed == 8 && len == 238);
-    CHECK(out[0] == 0xFF && out[3] == 0x01 && out[4] == 0x01 && out[5] == 0x03);
-    CHECK(out[6 + 7 * 29 + 2] == 7);            // 8th group carries ID 7
-    // Eight records WITH overflow fit: 6 + 4 + 8*29 = 242.
-    len = sb_can_encode_frame(out, 244, 1, recs, 20, 1, false, &packed);
-    CHECK(packed == 8 && len == 10 + 8 * 29);
-    // Default MTU 23 (20-byte payload): cannot carry one record.
-    CHECK(sb_can_encode_frame(out, 20, 1, recs, 20, 0, false, &packed) == 0 && packed == 0);
-    // Smallest legal output.
-    CHECK(sb_can_encode_frame(out, SB_CAN_FRAME_MIN_LEN, 1, recs, 20, 0xFFFF, true, &packed) ==
-          SB_CAN_FRAME_MIN_LEN && packed == 1);
-    // Nothing to send.
-    CHECK(sb_can_encode_frame(out, 244, 1, recs, 0, 0, false, &packed) == 0);
-}
-
-// ---------------------------------------------------------------------------
-// UART SB frame encoder
-// ---------------------------------------------------------------------------
-
-static const uint32_t BAUD[SB_UART_CHANNELS] = { 115200u, 9600u, 115200u, 115200u };
-
-static sb_uart_record_t ur(uint8_t chan, uint8_t data, uint32_t ts)
-{
-    sb_uart_record_t r = { .timestamp = ts, .chan = chan, .data = data };
-    return r;
-}
-
-static void test_uart_interleaved(void)
-{
-    // ch0 "Hi", ch1 "OK", ch0 "!" interleaved in arrival order.
-    const sb_uart_record_t recs[] = {
-        ur(0, 'H', 1000), ur(0, 'i', 1087), ur(1, 'O', 1200), ur(1, 'K', 2240), ur(0, '!', 2300),
-    };
-    uint8_t out[244];
-    size_t packed = 0;
-    static const uint8_t exp[] = {
-        0xFF, 0x00, 0x00, 0x01, 0x01, 0x04,   // battery %, FPGA errors, MCU errors, Transport TLV
-        0x52, 0x01, 0x00,                                 // run 1: ch0
-        0x50, 0x04, 0x00, 0xC2, 0x01, 0x00,               //   baud 115200
-        0x54, 0x04, 0xE8, 0x03, 0x00, 0x00,               //   ts 1000
-        0x51, 0x02, 'H', 'i',
-        0x52, 0x01, 0x01,                                 // run 2: ch1
-        0x50, 0x04, 0x80, 0x25, 0x00, 0x00,               //   baud 9600
-        0x54, 0x04, 0xB0, 0x04, 0x00, 0x00,               //   ts 1200
-        0x51, 0x02, 'O', 'K',
-        0x52, 0x01, 0x00,                                 // run 3: ch0
-        0x50, 0x04, 0x00, 0xC2, 0x01, 0x00,
-        0x54, 0x04, 0xFC, 0x08, 0x00, 0x00,               //   ts 2300
-        0x51, 0x01, '!',
-    };
-    const size_t len = sb_uart_encode_frame(out, sizeof(out), 5, BAUD, recs, 5, 0, &packed);
-    check_bytes("UART interleaved channels", out, len, exp, sizeof(exp));
-    CHECK(packed == 5);
-}
-
-static void test_uart_framing_break_dropped(void)
-{
-    uint8_t out[244];
-    size_t packed = 0;
-
-    // RS-485 (ch2): 'a', 'b' with framing error, 'c' -> runs "ab" (status 01) and "c".
-    sb_uart_record_t recs[3] = { ur(2, 'a', 0), ur(2, 'b', 87), ur(2, 'c', 174) };
-    recs[1].framing_err = true;
-    static const uint8_t exp_ferr[] = {
-        0xFF, 0x40, 0x00, 0x01, 0x01, 0x04,   // battery %, FPGA errors, MCU errors, Transport TLV
-        0x52, 0x01, 0x02, 0x50, 0x04, 0x00, 0xC2, 0x01, 0x00, 0x54, 0x04, 0x00, 0x00, 0x00, 0x00,
-        0x51, 0x02, 'a', 'b',
-        0x53, 0x01, 0x01,                                 // framing error on last byte
-        0x52, 0x01, 0x02, 0x50, 0x04, 0x00, 0xC2, 0x01, 0x00, 0x54, 0x04, 0xAE, 0x00, 0x00, 0x00,
-        0x51, 0x01, 'c',
-    };
-    size_t len = sb_uart_encode_frame(out, sizeof(out), 0, BAUD, recs, 3, 0, &packed);
-    check_bytes("UART framing error", out, len, exp_ferr, sizeof(exp_ferr));
-    CHECK(packed == 3);
-
-    // Break on ch0: 'z' then break (0x00) then 'y' -> "z\0" status 02, "y".
-    sb_uart_record_t brk[3] = { ur(0, 'z', 10), ur(0, 0x00, 97), ur(0, 'y', 2000) };
-    brk[1].brk = true;
-    static const uint8_t exp_brk[] = {
-        0xFF, 0x40, 0x00, 0x01, 0x01, 0x04,   // battery %, FPGA errors, MCU errors, Transport TLV
-        0x52, 0x01, 0x00, 0x50, 0x04, 0x00, 0xC2, 0x01, 0x00, 0x54, 0x04, 0x0A, 0x00, 0x00, 0x00,
-        0x51, 0x02, 'z', 0x00,
-        0x53, 0x01, 0x02,                                 // break
-        0x52, 0x01, 0x00, 0x50, 0x04, 0x00, 0xC2, 0x01, 0x00, 0x54, 0x04, 0xD0, 0x07, 0x00, 0x00,
-        0x51, 0x01, 'y',
-    };
-    len = sb_uart_encode_frame(out, sizeof(out), 1, BAUD, brk, 3, 0, &packed);
-    check_bytes("UART break", out, len, exp_brk, sizeof(exp_brk));
-
-    // Dropped before 'b' -> "a", then "b" with status 04; header flag DROPPED; overflow 2.
-    sb_uart_record_t dr[2] = { ur(0, 'a', 0), ur(0, 'b', 87) };
-    dr[1].dropped = true;
-    static const uint8_t exp_drop[] = {
-        0xFF, 0x10, 0x00, 0x01, 0x01, 0x04,   // battery %, FPGA errors, MCU errors, Transport TLV
-        0x03, 0x02, 0x02, 0x00,
-        0x52, 0x01, 0x00, 0x50, 0x04, 0x00, 0xC2, 0x01, 0x00, 0x54, 0x04, 0x00, 0x00, 0x00, 0x00,
-        0x51, 0x01, 'a',
-        0x52, 0x01, 0x00, 0x50, 0x04, 0x00, 0xC2, 0x01, 0x00, 0x54, 0x04, 0x57, 0x00, 0x00, 0x00,
-        0x51, 0x01, 'b',
-        0x53, 0x01, 0x04,                                 // dropped before this run
-    };
-    len = sb_uart_encode_frame(out, sizeof(out), 2, BAUD, dr, 2, 2, &packed);
-    check_bytes("UART dropped", out, len, exp_drop, sizeof(exp_drop));
-
-    // Dropped alone (no overflow TLV) still sets header bit1.
-    len = sb_uart_encode_frame(out, sizeof(out), 2, BAUD, dr, 2, 0, &packed);
-    CHECK(len > 0 && out[1] == 0x10);
-}
-
-static void test_uart_gap_and_full(void)
+static void test_value_encoders(void)
 {
     uint8_t out[400];
     size_t packed = 0;
-
-    // 115200 baud: 11 byte times = 954.86 us start-to-start. 956 us breaks, 954 us does not.
-    const sb_uart_record_t gap[3] = { ur(0, 'a', 0), ur(0, 'b', 956), ur(0, 'c', 956 + 954) };
-    size_t len = sb_uart_encode_frame(out, 244, 0, BAUD, gap, 3, 0, &packed);
-    CHECK(packed == 3);
-    CHECK(len == 6 + (17 + 1) + (17 + 2));
-    CHECK(out[6 + 18 + 15] == 0x51 && out[6 + 18 + 16] == 2 && out[6 + 18 + 17] == 'b' && out[6 + 18 + 18] == 'c');
-
-    // 9600 baud (ch1): 11 byte times = 11458 us. 11000 us continues the run.
-    const sb_uart_record_t slow[2] = { ur(1, 'p', 0), ur(1, 'q', 11000) };
-    len = sb_uart_encode_frame(out, 244, 0, BAUD, slow, 2, 0, &packed);
-    CHECK(len == 6 + 17 + 2);
-    // 9600 baud (the production setting, CONTRACT.md section 6): idle > 10 byte times
-    // (10.4 ms) splits the run - 11500 us start-to-start breaks.
-    const sb_uart_record_t slow_gap[2] = { ur(1, 'p', 0), ur(1, 'q', 11500) };
-    len = sb_uart_encode_frame(out, 244, 0, BAUD, slow_gap, 2, 0, &packed);
-    CHECK(len == 6 + (17 + 1) + (17 + 1) && packed == 2);
-
-    // Timestamp wrap (2^32 us): delta computed mod 2^32.
-    const sb_uart_record_t wrap[2] = { ur(0, 'w', 0xFFFFFFF0u), ur(0, 'x', 0x00000040u) };
-    len = sb_uart_encode_frame(out, 244, 0, BAUD, wrap, 2, 0, &packed);
-    CHECK(len == 6 + 17 + 2);
-
-    // Packet full: 300 contiguous bytes, 244-byte packet -> one run of 244 - 6 - 17 = 221.
-    static sb_uart_record_t many[300];
-    for (int i = 0; i < 300; i++) {
-        many[i] = ur(0, (uint8_t)i, (uint32_t)i * 87u);
-    }
-    len = sb_uart_encode_frame(out, 244, 0, BAUD, many, 300, 0, &packed);
-    CHECK(packed == 221 && len == 244 && out[22] == 221);
-    // A larger caller buffer must still respect the 244-byte wire limit.
-    len = sb_uart_encode_frame(out, sizeof(out), 0, BAUD, many, 300, 0, &packed);
-    CHECK(packed == 221 && len == 244 && out[22] == 221);
-    // The remaining bytes are retained for the next packet, in order.
-    len = sb_uart_encode_frame(out, sizeof(out), 1, BAUD, many + packed, 300 - packed, 0, &packed);
-    CHECK(packed == 79 && len == 6 + 17 + 79 && out[23] == (uint8_t)221);
-    // Too small for one run with status.
-    CHECK(sb_uart_encode_frame(out, SB_UART_FRAME_MIN_LEN - 1, 0, BAUD, many, 300, 0, &packed) == 0);
-}
-
-static void test_uart_channel3(void)
-{
-    // Probe UART P1.9 (section 7.2): 0x52 = 3, 0x50 = 115200. "PB" at 115200 (87 us apart),
-    // then a ch0 byte: two runs.
-    const sb_uart_record_t recs[] = { ur(3, 'P', 10000), ur(3, 'B', 10087), ur(0, 'x', 10100) };
-    uint8_t out[244];
-    size_t packed = 0;
-    static const uint8_t exp[] = {
-        0xFF, 0x00, 0x00, 0x01, 0x01, 0x04,   // battery %, FPGA errors, MCU errors, Transport TLV
-        0x52, 0x01, 0x03,                                 // channel 3 = probe P1.9
-        0x50, 0x04, 0x00, 0xC2, 0x01, 0x00,               // 115200
-        0x54, 0x04, 0x10, 0x27, 0x00, 0x00,               // ts 10000
-        0x51, 0x02, 'P', 'B',
-        0x52, 0x01, 0x00, 0x50, 0x04, 0x00, 0xC2, 0x01, 0x00, 0x54, 0x04, 0x74, 0x27, 0x00, 0x00,
-        0x51, 0x01, 'x',
-    };
-    const size_t len = sb_uart_encode_frame(out, sizeof(out), 3, BAUD, recs, 3, 0, &packed);
-    check_bytes("UART channel 3", out, len, exp, sizeof(exp));
-    CHECK(packed == 3);
-}
-
-// ---------------------------------------------------------------------------
-// DIO (edge counter) SB frame encoder, section 7.2
-// ---------------------------------------------------------------------------
-
-static void test_ctr_encode(void)
-{
-    sb_ctr_record_t k[2];
-    uint8_t out[244];
-    size_t packed = 0;
-
-    assert(sb_ctr_rec_decode(REC_CTR, &k[0]));
-    assert(sb_ctr_rec_decode(REC_CTR_SAT, &k[1]));
-
-    static const uint8_t exp_one[] = {
-        0xFF, 0x10, 0x00, 0x01, 0x01, 0x02,   // battery %, FPGA errors, MCU errors, Transport TLV
-        0x30, 0x01, 0x02,                                 // Channel Mask = PROBE2
-        0x33, 0x0A,
-        0xE8, 0x03, 0x00, 0x00,                           // rise 1000 LE
-        0x00, 0xE1, 0xF5, 0x05,                           // ts 100,000,000 us LE
-        0x03,                                             // glitch 3
-        0x03,                                             // flags: level | record dropped
-    };
-    size_t len = sb_ctr_encode_frame(out, sizeof(out), 9, k, 1, false, &packed);
-    check_bytes("DIO counter, one record", out, len, exp_one, sizeof(exp_one));
+    sb_can_record_t recs[40];
+    for (size_t i = 0; i < 40; i++) recs[i] = can_rec(REC_CAN_STD);
+    const uint8_t can_expected[] = {0xFF,0,0,3,8,0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88};
+    size_t len = sb_can_encode_frame(out, sizeof(out), 7, recs, 1, 0, false, &packed);
+    check_bytes("CAN captured data only", out, len, can_expected, sizeof(can_expected));
     CHECK(packed == 1);
+    len = sb_can_encode_frame(out, sizeof(out), 7, recs, 40, 0, false, &packed);
+    CHECK(len == 237 && packed == 29 && out[4] == 232);
+    for (size_t i = 0; i < packed; i++) CHECK(memcmp(out + 5 + 8*i, recs[i].data, 8) == 0);
+    len = sb_can_encode_frame(out, 20, 0, recs, 40, 1, true, &packed);
+    CHECK(len == 13 && packed == 1 && out[1] == 0x10 && out[2] == 0x40 && out[4] == 8);
+    CHECK(sb_can_encode_frame(out, 12, 0, recs, 1, 0, false, &packed) == 0 && packed == 0);
+    recs[0] = can_rec(REC_CAN_EXT_DLC0);
+    len = sb_can_encode_frame(out, 5, 0, recs, 1, 0, false, &packed);
+    const uint8_t empty_dropped[] = {0xFF,0x10,0x40,3,0};
+    check_bytes("CAN empty dropped record", out, len, empty_dropped, sizeof(empty_dropped));
+    CHECK(packed == 1);
+    recs[0] = can_rec(REC_CAN_STD);
+    recs[0].flags |= SB_CAN_REC_FLAG_RTR;
+    len = sb_can_encode_frame(out, 5, 0, recs, 1, 0, false, &packed);
+    CHECK(len == 5 && packed == 1 && out[4] == 0 && out[1] == 0 && out[2] == 0);
+    recs[0].flags = 0x1B;
+    recs[0].dlc = 15;
+    len = sb_can_encode_frame(out, sizeof(out), 0, recs, 1, 0, false, &packed);
+    CHECK(len == 13 && out[1] == 0x40 && out[4] == 8 && packed == 1);
+    CHECK(memcmp(out + 5, recs[0].data, 8) == 0);
+    len = sb_can_encode_frame(out, 5, 0, NULL, 0, 99, false, &packed);
+    check_bytes("CAN error-only", out, len, empty_dropped, sizeof(empty_dropped));
+    CHECK(packed == 0);
+    CHECK(sb_can_encode_frame(out, 244, 0, NULL, 0, 0, false, &packed) == 0);
+    CHECK(sb_can_encode_frame(out, 244, 0, NULL, 1, 0, false, &packed) == 0);
+    CHECK(sb_can_encode_frame(out, 244, 0, recs, 1, 0, false, NULL) == 0);
 
-    // Two records in one frame (receivers must handle repeats), link dropped -> bit2 on both.
-    static const uint8_t exp_two[] = {
-        0xFF, 0x10, 0x00, 0x01, 0x01, 0x02,   // battery %, FPGA errors, MCU errors, Transport TLV
-        0x30, 0x01, 0x02,
-        0x33, 0x0A, 0xE8, 0x03, 0x00, 0x00, 0x00, 0xE1, 0xF5, 0x05, 0x03, 0x07,
-        0x33, 0x0A, 0xFF, 0xFF, 0xFF, 0xFF, 0x78, 0x56, 0x34, 0x12, 0xFF, 0x04,
-    };
-    len = sb_ctr_encode_frame(out, sizeof(out), 10, k, 2, true, &packed);
-    check_bytes("DIO counter, two records + link dropped", out, len, exp_two, sizeof(exp_two));
+    static sb_uart_record_t uart[300];
+    const uint32_t baud[SB_UART_CHANNELS] = {115200,9600,19200,115200};
+    for (size_t i = 0; i < 300; i++) {
+        uart[i] = (sb_uart_record_t){.chan=(uint8_t)(i%4), .data=(uint8_t)i, .timestamp=(uint32_t)(i*10000)};
+    }
+    uart[0].data = 'A'; uart[1].data = 'T'; uart[2].data = 0;
+    uart[1].framing_err = true; uart[2].brk = true; uart[2].dropped = true;
+    len = sb_uart_encode_frame(out, sizeof(out), 0, baud, uart, 3, 5, &packed);
+    const uint8_t uart_expected[] = {0xFF,0x50,0x40,4,3,'A','T',0};
+    check_bytes("UART values across channels and gaps", out, len, uart_expected, sizeof(uart_expected));
+    CHECK(packed == 3);
+    len = sb_uart_encode_frame(out, sizeof(out), 0, baud, uart, 300, 0, &packed);
+    CHECK(len == 244 && packed == 239 && out[4] == 239);
+    for (size_t i = 0; i < packed; i++) CHECK(out[5+i] == uart[i].data);
+    const size_t first_packed = packed;
+    len = sb_uart_encode_frame(out, sizeof(out), 1, baud, uart+first_packed, 300-first_packed, 0, &packed);
+    CHECK(len == 66 && packed == 61 && out[5] == 239 && out[1] == 0 && out[2] == 0);
+    CHECK(sb_uart_encode_frame(out, 5, 0, baud, uart, 1, 0, &packed) == 0);
+    len = sb_uart_encode_frame(out, 5, 0, baud, NULL, 0, 5, &packed);
+    CHECK(len == 5 && packed == 0 && out[4] == 0 && out[1] == 0x10 && out[2] == 0x40);
+
+    sb_ctr_record_t ctr[2];
+    CHECK(sb_ctr_rec_decode(REC_CTR, &ctr[0]));
+    CHECK(sb_ctr_rec_decode(REC_CTR_SAT, &ctr[1]));
+    len = sb_ctr_encode_frame(out, sizeof(out), 0, ctr, 2, true, &packed);
+    const uint8_t dio_expected[] = {0xFF,0x10,0x40,2,2,2,0};
+    check_bytes("DIO sampled levels only", out, len, dio_expected, sizeof(dio_expected));
     CHECK(packed == 2);
-
-    // Clean record, no drops: header flags 0.
-    len = sb_ctr_encode_frame(out, sizeof(out), 0, &k[1], 1, false, &packed);
-    CHECK(len == SB_CTR_FRAME_MIN_LEN && out[1] == 0x00 && out[20] == 0x00);
-    // Packing limit: room for exactly one group.
-    len = sb_ctr_encode_frame(out, SB_CTR_FRAME_MIN_LEN + SB_CTR_GROUP_LEN - 1u, 0, k, 2, false, &packed);
-    CHECK(len == SB_CTR_FRAME_MIN_LEN && packed == 1);
-    CHECK(sb_ctr_encode_frame(out, SB_CTR_FRAME_MIN_LEN - 1u, 0, k, 2, false, &packed) == 0 && packed == 0);
-    CHECK(sb_ctr_encode_frame(out, sizeof(out), 0, k, 0, false, &packed) == 0 && packed == 0);
-    CHECK(SB_CTR_FRAME_MIN_LEN == 21u);
+    len = sb_ctr_encode_frame(out, 6, 0, ctr, 2, false, &packed);
+    CHECK(len == 6 && packed == 1 && out[5] == 2);
+    len = sb_ctr_encode_frame(out, 6, 0, ctr+1, 1, false, &packed);
+    CHECK(len == 6 && packed == 1 && out[1] == 0 && out[2] == 0 && out[5] == 0);
+    CHECK(sb_ctr_encode_frame(out, 5, 0, ctr, 1, false, &packed) == 0);
 }
 
+// ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
 // Demux parser
 // ---------------------------------------------------------------------------
@@ -591,8 +365,7 @@ static void test_battery_frame(void)
         .rm_mah = 640u, .fcc_mah = 1150u, .gauge_flags = 0x0189u, .state = SBB_BATT_STATE_NORMAL,
     };
     static const uint8_t exp[] = {
-        0x39, 0x00, 0x00, 0x01, 0x01, 0x10,   // battery %, FPGA errors, MCU errors, Transport TLV
-        0xB0, 0x10,                                       // Battery Status, 16 bytes
+        0x39, 0x00, 0x00, 0x10, 0x10,   // battery, FPGA errors, MCU errors, protocol, TLV bytes
         0x45, 0x23, 0x01, 0x00,                           // uptime_ms
         0x80, 0x0E,                                       // 3712 mV
         0x06, 0xFF,                                       // -250 mA
@@ -605,15 +378,15 @@ static void test_battery_frame(void)
     uint8_t out[64];
     size_t len = sb_battery_encode_frame(out, sizeof(out), 2, &r);
     check_bytes("battery frame", out, len, exp, sizeof(exp));
-    CHECK(SB_BATTERY_FRAME_LEN == 24);
+    CHECK(SB_BATTERY_FRAME_LEN == 21);
 
     // Final SOCF frame with an unreadable gauge field set.
     sbb_battery_report_t f = r;
     f.state = SBB_BATT_STATE_SOCF_SHUTDOWN;
     f.current_ma = SBB_REPORT_NA_I16;
     len = sb_battery_encode_frame(out, sizeof(out), 0xFFFF, &f);
-    CHECK(len == 24 && out[0] == 57 && out[3] == 1 && out[5] == 0x10 && out[14] == 0xFF && out[15] == 0x7F && out[23] == 0x02);
-    CHECK(sb_battery_encode_frame(out, 23, 0, &r) == 0);
+    CHECK(len == 21 && out[0] == 57 && out[3] == 0x10 && out[4] == 16 && out[11] == 0xFF && out[12] == 0x7F && out[20] == 0x02);
+    CHECK(sb_battery_encode_frame(out, 20, 0, &r) == 0);
 
     // 0xB0 + 0xB2 Link Stats (section 7.2): six u32 LE, 0xFFFFFFFF = no such counter.
     const sb_link_stats_t ls = {
@@ -621,10 +394,8 @@ static void test_battery_frame(void)
         .fpga_records_dropped = 0u, .ble_frames_sent = 0x0000ABCDu, .ble_failures_or_drops = SB_LINK_STATS_NA,
     };
     static const uint8_t exp_ls[] = {
-        0x39, 0x00, 0x00, 0x01, 0x01, 0x10,   // aggregate link_errors needs live source classification
-        0xB0, 0x10,
+        0x39, 0x00, 0x00, 0x10, 0x28,   // battery, FPGA errors, MCU errors, protocol, TLV bytes
         0x45, 0x23, 0x01, 0x00, 0x80, 0x0E, 0x06, 0xFF, 0x39, 0x80, 0x02, 0x7E, 0x04, 0x89, 0x01, 0x02,
-        0xB2, 0x18,                                       // Link Stats, 24 bytes
         0x04, 0x03, 0x02, 0x01,                           // spi_transactions
         0x00, 0x00, 0x01, 0x00,                           // link_frames_ok
         0x07, 0x00, 0x00, 0x00,                           // link_errors
@@ -636,9 +407,9 @@ static void test_battery_frame(void)
     s2.state = SBB_BATT_STATE_SOCF_SHUTDOWN;              // the final frame carries 0xB2 too
     len = sb_battery_encode_frame_ex(out, sizeof(out), 3, &s2, &ls);
     check_bytes("battery + link stats", out, len, exp_ls, sizeof(exp_ls));
-    CHECK(SB_BATTERY_LINK_FRAME_LEN == 50);
-    CHECK(sb_battery_encode_frame_ex(out, 49, 3, &s2, &ls) == 0);
-    CHECK(sb_battery_encode_frame_ex(out, 24, 3, &s2, NULL) == 24);
+    CHECK(SB_BATTERY_LINK_FRAME_LEN == 45);
+    CHECK(sb_battery_encode_frame_ex(out, 44, 3, &s2, &ls) == 0);
+    CHECK(sb_battery_encode_frame_ex(out, 21, 3, &s2, NULL) == 21);
 }
 
 // ---------------------------------------------------------------------------
@@ -765,15 +536,7 @@ static void test_replay_gate_fails_closed(void)
 int main(int argc, char **argv)
 {
     test_decode();
-    test_can_encode_std();
-    test_can_encode_ext_dlc0_dropped();
-    test_can_encode_rtr_and_dlc15();
-    test_can_packing();
-    test_uart_interleaved();
-    test_uart_framing_break_dropped();
-    test_uart_gap_and_full();
-    test_uart_channel3();
-    test_ctr_encode();
+    test_value_encoders();
     test_demux_mixed();
     test_demux_with_counter();
     test_demux_misaligned_resync();
@@ -786,8 +549,6 @@ int main(int argc, char **argv)
         printf("%d FAILURE(S)\n", fails);
         return 1;
     }
-    printf("PASS: CAN/UART/counter record demux + resync, CAN TLV frames (std/ext/DLC0/RTR/DLC15/dropped/overflow/packing), "
-           "UART runs (interleaved/framing/break/dropped/gap/full/255 cap/channel 3), DIO edge-counter frames (0x30/0x33), "
-           "battery frame (0xB0, 0xB0+0xB2)\n");
+    puts("PASS: record decoding/demux/resync, raw CAN/UART/DIO values, errors, bounds, packing, retired measurement helper");
     return 0;
 }

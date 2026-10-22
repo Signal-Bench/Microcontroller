@@ -3,12 +3,15 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "signalbench_stream_types.h"
 
-// One BLE notification: battery %, FPGA errors, MCU/app errors, then TLVs.
-// The first TLV is always Transport Type: 01 01 <transport>.
-// No magic, version, sequence, or total-length field is sent.
+// One BLE notification: battery %, FPGA errors, MCU errors, protocol, value length,
+// then value bytes. Length counts only the bytes after the five-byte header.
+// Only captured bytes follow: no magic, version, sequence or inner TLV tags.
 #define SB_WIRE_PREFIX_LEN 3u
-#define SB_WIRE_HEADER_LEN (SB_WIRE_PREFIX_LEN + 3u)
+#define SB_WIRE_PROTOCOL_OFFSET 3u
+#define SB_WIRE_LENGTH_OFFSET 4u
+#define SB_WIRE_HEADER_LEN 5u
 #define SB_WIRE_MAX_FRAME_LEN 244u
 #define SB_WIRE_BATTERY_UNKNOWN 0xFFu
 
@@ -28,6 +31,8 @@
 #define SB_MCU_ERROR_GAUGE       0x10u
 #define SB_MCU_ERROR_BOARD       0x20u
 #define SB_MCU_ERROR_FRAME_LOSS  0x40u
+// Whole-byte sentinel, not a combination of individual error flags.
+#define SB_MCU_ERROR_NO_PROTOCOL 0xFFu // "no data type protocol received"
 
 typedef struct {
     uint8_t battery_pct;
@@ -44,9 +49,17 @@ static inline bool sb_wire_apply_status(uint8_t *out, size_t frame_len,
         (status->battery_pct > 100u && status->battery_pct != SB_WIRE_BATTERY_UNKNOWN)) {
         return false;
     }
+    if (out[SB_WIRE_LENGTH_OFFSET] != frame_len - SB_WIRE_HEADER_LEN ||
+        (out[SB_WIRE_PROTOCOL_OFFSET] == SB_BUS_NONE && frame_len != SB_WIRE_HEADER_LEN)) {
+        return false; // Unselected packets never carry value bytes.
+    }
     out[0] = status->battery_pct;
     out[1] |= status->fpga_errors;
-    out[2] |= status->mcu_errors;
+    if (out[SB_WIRE_PROTOCOL_OFFSET] == SB_BUS_NONE) {
+        out[2] = SB_MCU_ERROR_NO_PROTOCOL;
+    } else {
+        out[2] |= status->mcu_errors;
+    }
     return true;
 }
 
@@ -54,15 +67,16 @@ static inline bool sb_wire_write_header(uint8_t *out, size_t frame_len,
                                         uint8_t transport, uint8_t flags, uint16_t seq)
 {
     if (out == NULL || frame_len < SB_WIRE_HEADER_LEN || frame_len > SB_WIRE_MAX_FRAME_LEN ||
-        (flags & ~0x03u) != 0u) {
+        (flags & ~0x03u) != 0u ||
+        (transport == SB_BUS_NONE && frame_len != SB_WIRE_HEADER_LEN)) {
         return false;
     }
     (void)seq; // Retained as an internal retry counter; absent from the wire.
     out[0] = SB_WIRE_BATTERY_UNKNOWN;
     out[1] = 0u;
-    out[2] = flags != 0u ? SB_MCU_ERROR_FRAME_LOSS : 0u;
-    out[3] = 0x01u;
-    out[4] = 0x01u;
-    out[5] = transport;
+    out[2] = transport == SB_BUS_NONE ? SB_MCU_ERROR_NO_PROTOCOL :
+             flags != 0u ? SB_MCU_ERROR_FRAME_LOSS : 0u;
+    out[SB_WIRE_PROTOCOL_OFFSET] = transport;
+    out[SB_WIRE_LENGTH_OFFSET] = (uint8_t)(frame_len - SB_WIRE_HEADER_LEN);
     return true;
 }

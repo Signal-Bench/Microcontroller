@@ -11,7 +11,9 @@
 #include "signalbench_stream_types.h"
 
 esp_err_t sb_fpga_spi_live_init_bus(void);
-// Compatibility API: raw streaming has no mode command and returns NOT_SUPPORTED.
+// Send one raw Transport Type byte in a separate CS-low, 8-clock MOSI transfer.
+// Serialized with capture reads. ESP_OK means transmitted, not FPGA-confirmed;
+// FPGA gateware must decode this transaction (older images ignore MOSI).
 esp_err_t sb_fpga_spi_live_send_mode(sb_bus_type_t type);
 const sb_stream_driver_t *sb_fpga_spi_live_stream_driver(void);
 

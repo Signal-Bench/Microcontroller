@@ -43,8 +43,6 @@ static void can_stream_task(void *arg)
 
     while (1) {
         sb_frame_ctx_t frame;
-        uint32_t can_id = 0x500u + (s_frame_counter & 0x7Fu);
-        uint8_t dlc = 8;
         uint8_t data[8];
         size_t i;
 #if CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS
@@ -66,9 +64,7 @@ static void can_stream_task(void *arg)
         }
 
         sb_frame_init(&frame, SB_BUS_CAN);
-        (void)sb_frame_append_tlv(&frame, SB_TLV_CAN_ID, (const uint8_t *)&can_id, sizeof(can_id), &s_output, &s_frames_sent, TAG);
-        (void)sb_frame_append_tlv(&frame, SB_TLV_CAN_DLC, &dlc, sizeof(dlc), &s_output, &s_frames_sent, TAG);
-        (void)sb_frame_append_tlv(&frame, SB_TLV_CAN_DATA, data, sizeof(data), &s_output, &s_frames_sent, TAG);
+        (void)sb_frame_append_values(&frame, data, sizeof(data), &s_output, &s_frames_sent, TAG);
         (void)sb_frame_send(&frame, &s_output, &s_frames_sent, TAG);
 
         s_frame_counter++;
