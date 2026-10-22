@@ -99,9 +99,9 @@ are stripped, and duplicates from resends are dropped.
 If BLE rejects a chunk, the reader keeps it and retries it with the same
 internal counter before reading new data. The counter is not sent over BLE;
 the three status bytes are refreshed on each send attempt. The FPGA keeps buffering meanwhile.
-BOOT switching remains removed. App commands use
+BOOT switching remains removed. App commands use PR #3 SET_MODE (with one-byte compatibility writes) on UUID 0012; see
 [`BLE_CONTROL_PROTOCOL.md`](../../docs/BLE_CONTROL_PROTOCOL.md): a raw selector
-`00` through `04` is sent on MOSI in a separate CS-low, eight-clock transaction.
+`00` through `04` is sent on MOSI in raw builds in a separate CS-low, eight-clock transaction.
 The command task shares the capture task's SPI mutex. The existing `5C` read/ACK
 block and all data framing are unchanged. FPGA gateware must decode that short
 transaction; older images ignore MOSI or do not implement selector commands.
@@ -109,7 +109,7 @@ SPI success confirms transmission, not a mode change inside the FPGA.
 Before a valid selector is transmitted for the current BLE connection, captured
 values still stream with protocol and MCU error `FF`:
 `[battery] [FPGA errors] FF FF [length] [captured bytes...]`.
-Length counts the actual captured bytes; the MCU `FF` sentinel does not imply
+Length counts the entire payload, including CAN/UART record TLVs; the MCU `FF` sentinel does not imply
 an empty payload. An additional five-byte heartbeat repeats once per second
 while unselected: `[battery] [FPGA errors] FF FF 00`. Nonempty packets require
 the normal negotiated MTU and BLE flow-control capacity.
@@ -190,3 +190,11 @@ Run `idf.py build` in the project root. On a Linux host with GCC, run
 
 Program both the FPGA image and the ESP32 firmware; building alone does not
 update either device.
+
+CAN/UART record builds preserve CAN ID/DLC/status/timestamp and UART channel/
+baud/timestamp/data/status TLVs inside the payload. SET_MODE selects which
+record types reach BLE; non-selected queues are consumed before encoding, and
+the BLE boundary repeats the filter before sending. In raw builds, selecting
+CAN cannot relabel SPI samples: only actual matching packets pass. Explicit
+ALL mode is supported in records builds; initial FF remains the no-protocol
+state. See the packet/control documents for exact wire tables and replies.

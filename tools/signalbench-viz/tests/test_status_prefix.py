@@ -14,17 +14,17 @@ import app
 import sb_parse as sb
 
 
-PACKET = bytes.fromhex("39 04 08 04 02 41 54")
+PACKET = sb.build_value_frame(sb.TR_UART, sb.uart_group(0, b"AT", ts_us=10000, baud=115200), 57, 4, 8)
 
 
 def test_status_prefix_and_uart_data():
     frame = sb.parse_frame(PACKET)
-    assert len(PACKET) == 7 and frame.wire_format == "status" and frame.seq is None
+    assert len(PACKET) == 24 and frame.wire_format == "status" and frame.seq is None
     assert PACKET[3] == sb.TR_UART and PACKET[4] == len(PACKET[5:])
     assert frame.battery_pct == 57 and frame.fpga_errors == 4 and frame.mcu_errors == 8
     assert frame.transport == sb.TR_UART and frame.battery is None
-    assert frame.payload == b"AT" and not frame.uart
-    assert sb.build_value_frame(sb.TR_UART, b"AT", 57, 4, 8) == PACKET
+    assert frame.uart[0].data == b"AT" and frame.uart[0].chan == 0 and frame.uart[0].ts_us == 10000
+    assert sb.build_value_frame(sb.TR_UART, PACKET[5:], 57, 4, 8) == PACKET
 
 
 def test_no_protocol_default_is_empty_and_not_a_dropped_frame():
@@ -65,8 +65,8 @@ def test_no_protocol_pipeline_does_not_count_capture_data_or_loss(tmp_path):
 
 
 def test_full_packet_and_unknown_capacity():
-    raw = PACKET[:4] + b"\xEF" + bytes(range(239))
-    assert len(raw) == 244 and sb.parse_frame(raw).payload == bytes(range(239))
+    raw = sb.build_value_frame(sb.TR_UART, sb.uart_group(0, bytes(range(222)), ts_us=1, baud=115200))
+    assert len(raw) == 244 and sb.parse_frame(raw).uart[0].data == bytes(range(222))
     frame = sb.parse_frame(b"\xFF\x80\x10" + PACKET[3:])
     assert frame.battery_pct is None and frame.fpga_errors == 128 and frame.mcu_errors == 16
 
@@ -93,16 +93,18 @@ def test_packet_boundaries_and_length_validation():
 
 
 def test_length_counts_only_captured_bytes():
-    raw = bytes.fromhex("5F 00 00 03 08 11 22 33 44 55 66 77 88")
+    raw = bytes.fromhex("5F 00 00 03 1D 40 04 23 01 00 00 41 01 08 42 08 11 22 33 44 55 66 77 88 43 02 18 00 44 04 45 23 01 00")
     frame = sb.parse_frame(raw, packet_format="status")
-    assert len(raw) == 13 and raw[4] == 8 and not frame.can
-    assert frame.payload == bytes.fromhex("11 22 33 44 55 66 77 88")
+    assert len(raw) == 34 and raw[4] == 29 and frame.can[0].can_id == 0x123
+    assert frame.can[0].data == bytes.fromhex("11 22 33 44 55 66 77 88")
     for wrong in (0, len(raw), raw[4] - 1, raw[4] + 1):
         with pytest.raises(sb.ParseError, match="length mismatch"):
             sb.parse_frame(raw[:4] + bytes([wrong]) + raw[5:], packet_format="status")
-    # Tag-looking bytes are still captured data and must remain untouched.
-    frame = sb.parse_frame(bytes.fromhex("39 00 00 03 03 01 01 03"), packet_format="status")
+    # SPI values remain opaque; CAN/UART retain parseable record tags.
+    frame = sb.parse_frame(bytes.fromhex("39 00 00 01 03 01 01 03"), packet_format="status")
     assert frame.payload == bytes.fromhex("01 01 03")
+    with pytest.raises(sb.ParseError, match="Transport TLV"):
+        sb.parse_frame(bytes.fromhex("39 00 00 03 03 01 01 03"), packet_format="status")
 
 
 def test_error_codes_from_reference_and_no_protocol_override():
@@ -139,7 +141,7 @@ def test_status_pipeline_logs_headers_and_replays_csv_without_sequence(tmp_path)
     assert summary["battery_frames"] == 0 and summary["uart_sb_frames"] == 2
     with open(os.path.join(pipeline.run_dir, "values.csv"), newline="") as stream:
         rows = list(csv.DictReader(stream))
-    assert [row["hex"] for row in rows] == ["41 54", "42 43"]
+    assert [bytes.fromhex(row["hex"]) for row in rows] == [PACKET[5:], final[5:]]
     assert [row["packet_index"] for row in rows] == ["1", "2"]
     assert all(row["fpga_errors"] == "4" and row["mcu_errors"] == "8" for row in rows)
     replay = tmp_path / "replay.jsonl"
@@ -156,15 +158,23 @@ def test_all_protocol_values_and_empty_default_roundtrip_csv(tmp_path):
     packets.append(sb.build_value_frame(sb.TR_NONE, bytes(range(239)), 57, 4))
     packets.append(sb.build_value_frame(sb.TR_NONE, bytes(range(239, 256)), 57, 4))
     # Includes NUL, FF and tag-looking bytes, spanning the maximum value length.
-    for protocol in range(5):
+    for protocol in range(3):
         for values in (bytes(range(239)), bytes(range(239, 256)), b""):
             packets.append(sb.build_value_frame(protocol, values, 100, 0x45, 0x42))
+    can_body = sb.can_group(0x123, b"\x00\xFF", timestamp=7) + sb.can_group(0x456, b"", dlc=0, timestamp=8)
+    uart_body = (sb.uart_group(0, b"AT", ts_us=100, baud=9600) +
+                 sb.uart_group(2, b"\x00\xFF", ts_us=200, baud=19200) +
+                 sb.uart_group(3, b"P", ts_us=300, baud=115200))
+    packets += [sb.build_value_frame(sb.TR_CAN, can_body), sb.build_value_frame(sb.TR_UART, uart_body)]
     for packet in packets:
         pipeline.on_packet(start, packet)
     summary = pipeline.close(start + 1)
     assert summary["parse_errors"] == 0
-    assert summary["value_bytes"] == 6 * 256 and summary["value_packets"] == len(packets)
-    assert summary["can_records"] == 0 and not any(c.bytes for c in pipeline.uart.values())
+    assert summary["value_bytes"] == 4 * 256 + len(can_body) + len(uart_body) and summary["value_packets"] == len(packets)
+    assert summary["can_records"] == 2 and pipeline.uart[0].bytes == pipeline.uart[2].bytes == 2
+    with open(os.path.join(pipeline.run_dir, "uart.csv"), newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert [(row["chan"], row["hex"]) for row in rows] == [("0", "41 54"), ("2", "00 FF"), ("3", "50")]
     replay = tmp_path / "raw.jsonl"
     subprocess.run([sys.executable, os.path.join(HERE, "csv2replay.py"), pipeline.run_dir, str(replay)], check=True)
     records = [json.loads(line) for line in replay.read_text().splitlines()]

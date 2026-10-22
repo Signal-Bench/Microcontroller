@@ -19,7 +19,8 @@ static const char *TAG = "SB_CONTROL";
 
 typedef struct {
     uint32_t session;
-    uint8_t transport;
+    uint8_t len;
+    uint8_t data[SB_CTL_MAX_WRITE_LEN];
 } control_command_t;
 
 typedef struct {
@@ -30,17 +31,19 @@ typedef struct {
     bool subscribed;
     bool congested;
     sb_bus_type_t protocol;
+    bool protocol_received;
+    size_t result_len;
     uint8_t result[SB_CONTROL_RESULT_LEN];
 } control_state_t;
 
 static QueueHandle_t s_queue;
-static sb_control_select_fn s_select;
+static sb_ctl_platform_t s_platform;
+static sb_control_poweroff_fn s_poweroff;
 static sb_control_idle_fn s_idle;
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 static control_state_t s_state;
 static atomic_bool s_reply_pending;
 static uint16_t s_command_handle;
-static uint16_t s_legacy_handle;
 static uint16_t s_result_handle;
 static uint16_t s_result_cccd_handle;
 
@@ -64,23 +67,51 @@ sb_bus_type_t sb_ble_control_get_protocol(void)
     return state.connected ? state.protocol : SB_BUS_NONE;
 }
 
-static void control_publish_result(uint32_t session, uint8_t transport, esp_err_t err)
+bool sb_ble_control_has_protocol(void)
 {
-    uint8_t result[SB_CONTROL_RESULT_LEN] = {
-        transport,
-        err == ESP_OK ? SB_CONTROL_OK :
-        err == ESP_ERR_NOT_SUPPORTED ? SB_CONTROL_NOT_SUPPORTED : SB_CONTROL_FAILED,
-    };
+    const control_state_t state = control_snapshot();
+    return state.connected && state.protocol_received;
+}
 
+bool sb_ble_control_transport_forwarded(uint8_t transport)
+{
+    const control_state_t state = control_snapshot();
+    return !state.protocol_received || sb_ctl_transport_forwarded((uint8_t)state.protocol, transport);
+}
+
+bool sb_ble_control_forward_allowed(const uint8_t *frame, size_t len)
+{
+    const control_state_t state = control_snapshot();
+    return sb_ctl_filter_pass(state.protocol_received ? (uint8_t)state.protocol : SB_CTL_TRANSPORT_ALL,
+                               frame, len);
+}
+
+static uint8_t control_get_filter(void *ctx)
+{
+    (void)ctx;
+    return (uint8_t)sb_ble_control_get_protocol();
+}
+
+static void control_set_filter(void *ctx, uint8_t transport)
+{
+    const uint32_t session = *(const uint32_t *)ctx;
+    portENTER_CRITICAL(&s_lock);
+    if (s_state.connected && s_state.session == session) {
+        s_state.protocol = (sb_bus_type_t)transport;
+        s_state.protocol_received = true;
+    }
+    portEXIT_CRITICAL(&s_lock);
+}
+
+static void control_publish_result(uint32_t session, uint8_t *result, size_t len)
+{
     portENTER_CRITICAL(&s_lock);
     if (!s_state.connected || s_state.session != session) {
         portEXIT_CRITICAL(&s_lock);
         return;
     }
-    if (err == ESP_OK) {
-        s_state.protocol = (sb_bus_type_t)transport;
-    }
-    memcpy(s_state.result, result, sizeof(result));
+    memcpy(s_state.result, result, len);
+    s_state.result_len = len;
     portEXIT_CRITICAL(&s_lock);
 
     const TickType_t started = xTaskGetTickCount();
@@ -93,7 +124,7 @@ static void control_publish_result(uint32_t session, uint8_t transport, esp_err_
         }
         if (!state.congested && esp_ble_get_cur_sendable_packets_num(state.conn_id) > 0 &&
             esp_ble_gatts_send_indicate(state.gatts_if, state.conn_id, s_result_handle,
-                                        sizeof(result), result, false) == ESP_OK) {
+                                        len, result, false) == ESP_OK) {
             break;
         }
         if ((TickType_t)(xTaskGetTickCount() - started) >= timeout) {
@@ -111,11 +142,27 @@ static void control_execute(const control_command_t *command)
     if (!state.connected || state.session != command->session) {
         return;
     }
-    const sb_bus_type_t transport = (sb_bus_type_t)command->transport;
-    const esp_err_t err = s_select(transport);
-    ESP_LOGI(TAG, "protocol %s (0x%02x): %s", sb_bus_type_to_str(transport),
-             command->transport, esp_err_to_name(err));
-    control_publish_result(command->session, command->transport, err);
+    uint8_t result[SB_CTL_MAX_REPLY_LEN];
+    sb_ctl_post_action_t post = SB_CTL_POST_NONE;
+    sb_ctl_platform_t platform = s_platform;
+    platform.ctx = (void *)&command->session;
+    const size_t len = sb_ctl_dispatch(command->data, command->len, &platform,
+                                       result, sizeof(result), &post);
+    if (len == 0) return;
+    if (result[0] == (SB_CTL_OP_SET_MODE | SB_CTL_REPLY_FLAG) && result[2] == SB_CTL_ST_OK) {
+        sb_ctl_cmd_t parsed;
+        uint8_t opcode, request_id;
+        sb_ctl_status_t error;
+        if (sb_ctl_parse(command->data, command->len, &parsed, &opcode, &request_id, &error) == SB_CTL_PARSE_OK) {
+            control_set_filter((void *)&command->session, parsed.transport);
+        }
+    }
+    control_publish_result(command->session, result, len);
+    if (post == SB_CTL_POST_POWER_OFF && s_poweroff != NULL) {
+        vTaskDelay((300u + portTICK_PERIOD_MS - 1u) / portTICK_PERIOD_MS);
+        const control_state_t current = control_snapshot();
+        if (current.connected && current.session == command->session) s_poweroff(result[SB_CTL_REPLY_HDR_LEN]);
+    }
 }
 
 static void control_poll(void)
@@ -125,7 +172,7 @@ static void control_poll(void)
         control_execute(&command);
     } else {
         const control_state_t state = control_snapshot();
-        if (s_idle != NULL && state.connected && state.protocol == SB_BUS_NONE) {
+        if (s_idle != NULL && state.connected && !state.protocol_received) {
             s_idle();
         }
     }
@@ -139,9 +186,10 @@ static void control_task(void *arg)
     }
 }
 
-esp_err_t sb_ble_control_init(sb_control_select_fn select, sb_control_idle_fn idle)
+esp_err_t sb_ble_control_init(const sb_ctl_platform_t *platform, sb_control_idle_fn idle,
+                             sb_control_poweroff_fn poweroff)
 {
-    if (select == NULL) {
+    if (platform == NULL || platform->select_source == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
     if (s_queue != NULL) {
@@ -151,11 +199,16 @@ esp_err_t sb_ble_control_init(sb_control_select_fn select, sb_control_idle_fn id
     if (s_queue == NULL) {
         return ESP_ERR_NO_MEM;
     }
-    s_select = select;
+    s_platform = *platform;
+    s_platform.get_filter = control_get_filter;
+    s_platform.set_filter = control_set_filter;
+    s_platform.get_active_source = control_get_filter;
+    s_poweroff = poweroff;
     s_idle = idle;
     s_state.gatts_if = ESP_GATT_IF_NONE;
     s_state.protocol = SB_BUS_NONE;
-    memset(s_state.result, SB_CONTROL_NO_RESULT, sizeof(s_state.result));
+    s_state.protocol_received = false;
+    s_state.result_len = 0;
     if (xTaskCreate(control_task, "sb_control", CONTROL_TASK_STACK, NULL,
                     CONTROL_TASK_PRIORITY, NULL) != pdPASS) {
         vQueueDelete(s_queue);
@@ -165,11 +218,9 @@ esp_err_t sb_ble_control_init(sb_control_select_fn select, sb_control_idle_fn id
     return ESP_OK;
 }
 
-void sb_ble_control_set_handles(uint16_t command, uint16_t legacy_command,
-                               uint16_t result, uint16_t result_cccd)
+void sb_ble_control_set_handles(uint16_t command, uint16_t result, uint16_t result_cccd)
 {
     s_command_handle = command;
-    s_legacy_handle = legacy_command;
     s_result_handle = result;
     s_result_cccd_handle = result_cccd;
 }
@@ -203,17 +254,11 @@ static esp_gatt_status_t control_write(const esp_ble_gatts_cb_param_t *param)
         portEXIT_CRITICAL(&s_lock);
         return ESP_GATT_OK;
     }
-    if (param->write.len != 1) {
+    if (param->write.len == 0 || param->write.len > SB_CTL_MAX_WRITE_LEN) {
         return ESP_GATT_INVALID_ATTR_LEN;
     }
-    if (!sb_bus_type_is_valid((sb_bus_type_t)param->write.value[0])) {
-        return ESP_GATT_OUT_OF_RANGE;
-    }
-    // Copy the byte; the stack owns param->write.value after this callback.
-    const control_command_t command = {
-        .session = state.session,
-        .transport = param->write.value[0],
-    };
+    control_command_t command = {.session = state.session, .len = (uint8_t)param->write.len};
+    memcpy(command.data, param->write.value, command.len);
     return xQueueSend(s_queue, &command, 0) == pdTRUE ? ESP_GATT_OK : ESP_GATT_NO_RESOURCES;
 }
 
@@ -224,9 +269,7 @@ static void control_read(esp_gatt_if_t gatts_if, const esp_ble_gatts_cb_param_t 
     esp_gatt_status_t status = ESP_GATT_OK;
     rsp.attr_value.handle = param->read.handle;
     rsp.attr_value.offset = param->read.offset;
-    // Legacy telemetry value was empty before control writes were added.
-    const size_t len = param->read.handle == s_legacy_handle ? 0u :
-                       param->read.handle == s_result_cccd_handle ? 2u : SB_CONTROL_RESULT_LEN;
+    const size_t len = param->read.handle == s_result_cccd_handle ? 2u : state.result_len;
     const uint8_t cccd[2] = {state.subscribed ? 1u : 0u, 0u};
     const uint8_t *value = param->read.handle == s_result_cccd_handle ? cccd : state.result;
     if (!state.connected || state.conn_id != param->read.conn_id) {
@@ -256,7 +299,8 @@ void sb_ble_control_on_event(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
         s_state.protocol = SB_BUS_NONE;
         s_state.conn_id = param->connect.conn_id;
         s_state.gatts_if = gatts_if;
-        memset(s_state.result, SB_CONTROL_NO_RESULT, sizeof(s_state.result));
+        s_state.protocol_received = false;
+        s_state.result_len = 0;
         portEXIT_CRITICAL(&s_lock);
         break;
     case ESP_GATTS_DISCONNECT_EVT:
@@ -266,7 +310,8 @@ void sb_ble_control_on_event(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
             s_state.subscribed = false;
             s_state.protocol = SB_BUS_NONE;
             s_state.session++;
-            memset(s_state.result, SB_CONTROL_NO_RESULT, sizeof(s_state.result));
+            s_state.protocol_received = false;
+            s_state.result_len = 0;
         }
         portEXIT_CRITICAL(&s_lock);
         // Old in-flight work is also checked against the session before execution
@@ -283,7 +328,7 @@ void sb_ble_control_on_event(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
         portEXIT_CRITICAL(&s_lock);
         break;
     case ESP_GATTS_WRITE_EVT:
-        if (param->write.handle == s_command_handle || param->write.handle == s_legacy_handle ||
+        if (param->write.handle == s_command_handle ||
             param->write.handle == s_result_cccd_handle) {
             const esp_gatt_status_t status = control_write(param);
             if (param->write.need_rsp) {
@@ -297,8 +342,7 @@ void sb_ble_control_on_event(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
         }
         break;
     case ESP_GATTS_READ_EVT:
-        if (param->read.handle == s_result_handle || param->read.handle == s_result_cccd_handle ||
-            param->read.handle == s_legacy_handle) {
+        if (param->read.handle == s_result_handle || param->read.handle == s_result_cccd_handle) {
             control_read(gatts_if, param);
         }
         break;

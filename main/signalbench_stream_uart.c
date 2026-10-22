@@ -9,6 +9,7 @@
 #include "sdkconfig.h"
 
 #include "signalbench_stream_frame.h"
+#include "fpga_spi_live/signalbench_link_records.h"
 
 #ifndef CONFIG_LOG_MAXIMUM_LEVEL
 #define CONFIG_LOG_MAXIMUM_LEVEL ESP_LOG_INFO
@@ -74,8 +75,13 @@ static void uart_stream_task(void *arg)
         }
 
         sb_frame_init(&frame, SB_BUS_UART);
-        (void)sb_frame_append_values(&frame, (const uint8_t *)payload, (uint8_t)payload_len, &s_output, &s_frames_sent, TAG);
-        (void)sb_frame_send(&frame, &s_output, &s_frames_sent, TAG);
+        sb_uart_record_t records[sizeof(payload)] = {0};
+        for (int i = 0; i < payload_len; i++) records[i].data = (uint8_t)payload[i];
+        const uint32_t bauds[SB_UART_CHANNELS] = {SB_UART_BAUD_RATE};
+        size_t packed;
+        const size_t len = sb_uart_encode_frame(frame.buf, sizeof(frame.buf), 0, bauds,
+                                                records, (size_t)payload_len, 0, &packed);
+        if (len && sb_frame_output_ready(&s_output) && s_output.tx(frame.buf, len)) s_frames_sent++;
 
         s_frame_counter++;
 #if CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS

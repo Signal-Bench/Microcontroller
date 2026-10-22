@@ -17,6 +17,12 @@
  *   s_snap        : task writes, any task reads via sbb_get_snapshot(); s_snap_mux
  *                   critical section (copy of ~60 bytes).
  *   s_btn_pending : task-local; the ISR only does vTaskNotifyGiveFromISR().
+ *   s_remote_off  : remote (BLE) power-off request state; any task sets PENDING via
+ *                   sbb_request_power_off(), sbb_task runs it from its top-level loop only
+ *                   (never nested inside a gauge sequence). s_snap_mux critical section.
+ *   s_powering_off: sbb_task is inside a power-off path (tap, hold, SOCF, USB-out kill);
+ *                   sbb_power_off_pending() reports it so BLE POWER_OFF answers BUSY.
+ *                   s_snap_mux critical section.
  *   I2C bus       : sbb_i2c.c mutex.
  *
  * Timing: ISR WCET is a single FreeRTOS notify (~2 us). No blocking in ISR.
@@ -142,6 +148,23 @@ static uint32_t s_batt_pending_since;
 /* Report sink: written by sbb_set_report_sink() (any task), read by sbb_task; copied under
  * s_snap_mux so the three pointers are always a consistent set. */
 static sbb_report_sink_t s_sink;
+
+/* Remote power-off (sbb_request_power_off). Guarded by s_snap_mux. No task notify is used to
+ * wake sbb_task: its notification means "button edge", so the 50 ms service tick polls this. */
+typedef enum {
+    SBB_REMOTE_OFF_IDLE = 0,
+    SBB_REMOTE_OFF_PENDING,
+    SBB_REMOTE_OFF_RUNNING,
+} sbb_remote_off_state_t;
+static sbb_remote_off_state_t s_remote_off = SBB_REMOTE_OFF_IDLE;
+static bool s_powering_off;
+
+static void set_powering_off(bool on)
+{
+    taskENTER_CRITICAL(&s_snap_mux);
+    s_powering_off = on;
+    taskEXIT_CRITICAL(&s_snap_mux);
+}
 
 /* ---------------- helpers ---------------- */
 uint32_t sbb_now_ms(void)
@@ -323,7 +346,8 @@ static void kill_power(void)
     drain_presses();
 }
 
-#if CONFIG_SBB_POWEROFF_ON_SHORT_PRESS
+/* Not guarded by CONFIG_SBB_POWEROFF_ON_SHORT_PRESS any more: the remote power-off
+ * (sbb_request_power_off) uses it in every configuration. */
 static void do_poweroff(void)
 {
     sbb_evt("POWEROFF");
@@ -331,7 +355,22 @@ static void do_poweroff(void)
     blink_ring3();
     kill_power();
 }
-#endif
+
+/* The RUN-mode short-press power-off, shared by a button tap and the remote request so the
+ * two can never drift apart. Runs on sbb_task only (blinks and kill_power() block it). */
+static void short_press_poweroff(void)
+{
+    set_powering_off(true);
+    if (usb_known_present()) {
+        sbb_evt("POWEROFF");          /* same feedback as a real power-off ... */
+        blink_ring3();
+        enter_chgdisp();              /* ... but USB holds the rail up: look off instead */
+        drain_presses();
+    } else {
+        do_poweroff();
+    }
+    set_powering_off(false);          /* reached on USB, or if KILL did not take effect */
+}
 
 /* ---------------- button: classified on release (review H1) ----------------
  * PB_INT falls 32 ms into every press and tracks PB until release or the LTC2954 forced-off
@@ -347,14 +386,7 @@ static void on_tap(void)
         return;
     }
 #if CONFIG_SBB_POWEROFF_ON_SHORT_PRESS
-    if (usb_known_present()) {
-        sbb_evt("POWEROFF");          /* same feedback as a real power-off ... */
-        blink_ring3();
-        enter_chgdisp();              /* ... but USB holds the rail up: look off instead */
-        drain_presses();
-        return;
-    }
-    do_poweroff();
+    short_press_poweroff();
 #else
     ESP_LOGI(TAG, "power-off on short press disabled (CONFIG_SBB_POWEROFF_ON_SHORT_PRESS)");
 #endif
@@ -370,7 +402,36 @@ static void on_hold(void)
         enter_chgdisp();              /* Q8 keeps the rail up: look off, no blink */
         return;
     }
+    set_powering_off(true);
     kill_power();                     /* battery: off now (the LTC2954 would at ~3.1 s) */
+    set_powering_off(false);
+}
+
+/* Remote power-off request (BLE POWER_OFF): the tap path, picked up on the service tick. */
+static void remote_off_service(void)
+{
+    bool run;
+
+    taskENTER_CRITICAL(&s_snap_mux);
+    run = (s_remote_off == SBB_REMOTE_OFF_PENDING);
+    if (run) {
+        s_remote_off = SBB_REMOTE_OFF_RUNNING;
+    }
+    taskEXIT_CRITICAL(&s_snap_mux);
+    if (!run) {
+        return;
+    }
+    sbb_evt("BTN REMOTE_OFF");
+    if (s_work.mode != SBB_MODE_CHGDISP) {   /* CHGDISP: already looks off, no-op */
+        short_press_poweroff();
+    }
+    /* Reached on USB (now CHGDISP), or on battery if KILL did not take effect. Publish the new
+     * mode in the same critical section that clears the request, so a POWER_OFF arriving right
+     * after sees CHGDISP ("already looks off") rather than a stale RUN. */
+    taskENTER_CRITICAL(&s_snap_mux);
+    s_snap.mode = s_work.mode;
+    s_remote_off = SBB_REMOTE_OFF_IDLE;
+    taskEXIT_CRITICAL(&s_snap_mux);
 }
 
 static void press_begin(uint32_t now)
@@ -434,7 +495,9 @@ static void on_usb_change(bool present)
             /* Already looked off: finish quietly, no second blink. If the LTC2954 was never
              * turned on (USB-only cold start) the rail drops by itself and KILL is moot. */
             sbb_evt("POWEROFF");
+            set_powering_off(true);
             kill_power();
+            set_powering_off(false);
 #else
             s_work.mode = SBB_MODE_RUN;
 #endif
@@ -684,6 +747,7 @@ static void socf_shutdown(void)
 
     sbb_evt("SOCF_SHUTDOWN vbat=%u soc=%u", (unsigned)s_work.voltage_mv, (unsigned)s_work.soc_pct);
     console_flush();
+    set_powering_off(true);
 
     if (sink.prepare_shutdown != NULL) {
         sink.prepare_shutdown();
@@ -716,6 +780,7 @@ static void socf_shutdown(void)
     ESP_LOGI(TAG, "SOCF final frame sent=%d flushed=%d after %u ms", sent ? 1 : 0, flushed ? 1 : 0,
              (unsigned)(sbb_now_ms() - t0));
     kill_power();
+    set_powering_off(false);
 
     /* Still running: USB appeared during kill_power()'s confirm window (CHGDISP), or the
      * rail is held from elsewhere. Undo prepare_shutdown() and report the true state so the
@@ -960,6 +1025,11 @@ static void sbb_task(void *arg)
             cfg_retry_armed = false;
         }
 
+        /* Remote power-off only here, at the top level: service() is also re-entered through
+         * sbb_sleep_service() inside gauge sequences (CONFIG UPDATE, DM block writes), and a
+         * KILL in the middle of one would leave the gauge in CFGUPDATE. A request made during
+         * a gauge sequence waits for it to finish. */
+        remote_off_service();
         sbb_sleep_service(SBB_TICK_MS);
 
 #if CONFIG_SBB_STACK_DEBUG
@@ -1109,4 +1179,40 @@ esp_err_t sbb_get_snapshot(sbb_snapshot_t *out)
     *out = s_snap;
     taskEXIT_CRITICAL(&s_snap_mux);
     return ESP_OK;
+}
+
+esp_err_t sbb_request_power_off(sbb_poweroff_outcome_t *outcome)
+{
+    esp_err_t err = ESP_OK;
+    sbb_poweroff_outcome_t o;
+
+    if (!s_inited || (s_task == NULL)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    taskENTER_CRITICAL(&s_snap_mux);
+    if ((s_remote_off != SBB_REMOTE_OFF_IDLE) || s_powering_off) {
+        o = SBB_POWEROFF_OUTCOME_OFF_NOW;
+        err = ESP_ERR_NOT_FINISHED;               /* busy: a power-off is pending or running */
+    } else if (s_snap.mode == SBB_MODE_CHGDISP) {
+        o = SBB_POWEROFF_OUTCOME_ALREADY_OFF;     /* no-op, nothing queued */
+    } else {
+        o = (s_snap.exp_valid && s_snap.usb_present) ? SBB_POWEROFF_OUTCOME_LOOKS_OFF
+                                                     : SBB_POWEROFF_OUTCOME_OFF_NOW;
+        s_remote_off = SBB_REMOTE_OFF_PENDING;
+    }
+    taskEXIT_CRITICAL(&s_snap_mux);
+    if (outcome != NULL) {
+        *outcome = o;
+    }
+    return err;
+}
+
+bool sbb_power_off_pending(void)
+{
+    bool pending;
+
+    taskENTER_CRITICAL(&s_snap_mux);
+    pending = (s_remote_off != SBB_REMOTE_OFF_IDLE) || s_powering_off;
+    taskEXIT_CRITICAL(&s_snap_mux);
+    return pending;
 }

@@ -1,93 +1,114 @@
-# SignalBench five-byte header and captured values
+# SignalBench five-byte header and protocol payload
 
-Each BLE data notification contains this fixed header followed by captured bus
-bytes. It replaces the SB v1/v2 envelope and all inner TLV tags. The framed
-FPGA-to-ESP32 SPI link remains unchanged; the MCU strips its link/record metadata
-before building BLE values.
+Every BLE capture notification has the same five-byte header. Length remains
+**one byte**. CAN and UART retain per-record metadata inside the payload so a
+receiver can decode IDs, DLCs, channels and record boundaries. SPI/I2C/DIO use
+their captured-value adapters. The FPGA SPI read/ACK/CRC framing is unchanged.
 
 ```text
-[battery %] [FPGA errors] [MCU errors] [protocol] [value length] [captured bytes...]
+[battery %] [FPGA errors] [MCU errors] [protocol] [payload length] [payload...]
 ```
 
 | Offset | Bytes | Meaning |
 | --- | --- | --- |
-| 0 | 1 | Remaining battery charge: decimal 0?100; `FF` means unavailable |
-| 1 | 1 | FPGA/link error bitmask, defined below |
-| 2 | 1 | MCU error bitmask; `FF` is the special no-protocol error |
-| 3 | 1 | I2C `00`, SPI `01`, DIO `02`, CAN `03`, UART `04`; unselected `FF` |
-| 4 | 1 | Number of captured value bytes after this header: 0?239 (`00`?`EF`) |
-| 5+ | Length | Only captured data bytes, verbatim |
+| 0 | 1 | Battery percent 0-100 decimal; `FF` means unavailable |
+| 1 | 1 | FPGA/link error flags |
+| 2 | 1 | MCU error flags; whole-byte `FF` means no protocol received |
+| 3 | 1 | `00` I2C, `01` SPI, `02` DIO, `03` CAN, `04` UART; initial `FF` unknown |
+| 4 | 1 | Number of payload bytes following the header, 0-239 (`00`-`EF`) |
+| 5+ | Length | Protocol payload, including any per-record TLV metadata |
 
-The header is **5 bytes**; byte 4 equals the notification length minus 5.
-There are no inner type/length bytes, IDs, DLCs, channel IDs, baud rates,
-timestamps, SPI settings, overflow counts, magic, version, sequence, or checksum.
-A captured byte may have any value, including `00`, `FF`, or bytes resembling
-old TLV tags. Do not scan or skip tags inside this payload.
+Byte 4 must equal notification length minus five. It counts **all payload bytes**,
+including record type/length tags and metadata, not just captured bus data. There
+is no magic, version, sequence, wire checksum or inner Transport Type TLV.
+One notification is one complete packet, at most 244 bytes and no larger than
+ATT MTU minus three. Reject mismatched lengths and invalid battery percentages.
+All multibyte metadata values are little-endian; captured data bytes are preserved.
 
-Each notification contains one complete packet of at most 244 bytes and no
-larger than ATT MTU minus three. Preserve notification boundaries and reject
-invalid battery percentages, mismatched lengths and oversized packets. Captured
-byte order is preserved; the envelope imposes no numeric endianness on values.
+## No-protocol default and selection
 
-## Default before protocol selection
-
-On boot and each new BLE connection, protocol defaults to **`FF`**. Captured
-values still stream while subscribed and the normal payload/MTU requirements
-are met. Protocol and MCU error remain `FF`, with a real length and values:
-
-```text
-[battery %] [FPGA errors] FF FF [length] [captured bytes...]
-```
-
-For example, four captured bytes at 95% battery and no FPGA errors:
+On boot and each connection, protocol and MCU error default to `FF`. Length and
+payload still carry real input data while subscribed and the normal MTU/buffer
+requirements are met. For example, four opaque input bytes at 95%:
 
 ```text
 5F 00 FF FF 04 DE AD BE EF
 ```
 
-MCU `FF` means **"no data type protocol received"**. It does not mean that values
-are absent. Check the whole-byte sentinel before decoding error bits; it does
-not mean all individual errors or packet loss. Battery and FPGA status remain
-meaningful. The receiver may display/log these opaque bytes, but must not assign
-them a bus decoder from protocol `FF` alone.
+MCU `FF` means **"no data type protocol received"**, not empty data or all error
+bits. Do not choose a CAN/UART decoder when protocol is unknown. Metadata remains
+in the payload if it came from a record adapter, but `FF` alone does not identify
+the adapter. A header-only heartbeat `[battery] [FPGA errors] FF FF 00` also repeats
+once per second while unselected, including at default ATT MTU.
 
-An additional header-only heartbeat repeats once per second while unselected,
-including at the default ATT MTU: `[battery %] [FPGA errors] FF FF 00`. No padding
-follows that heartbeat. Captured data is never synthesized to fill an empty
-packet. Nonempty capture packets still require the normal MTU and buffer space.
+SET_MODE on the single BLE Command characteristic selects a forwarding filter.
+After success, only matching source packets are sent and their real protocol
+code is retained. Filtered records are consumed without blocking capture/ACK.
+A failed command leaves the previous selection unchanged. Disconnect restores
+the no-protocol default. In records builds, explicit SET_MODE `FF` selects ALL,
+which emits actual protocol codes and differs from the initial unknown state.
+See [BLE_CONTROL_PROTOCOL.md](BLE_CONTROL_PROTOCOL.md) for commands/replies.
 
-A valid `00`-`04` command is sent on MOSI. Once its transfer succeeds, subsequent
-capture packets retain the encoder's actual protocol code. The sender does not
-blindly relabel a raw SPI payload as CAN or UART. A failed command leaves the
-previous selection unchanged; disconnect resets selection to `FF` without
-requiring future capture values to be empty. Command `FF` remains invalid. See
-[BLE_CONTROL_PROTOCOL.md](BLE_CONTROL_PROTOCOL.md) for writes and results.
+## CAN payload (`03`)
 
-Standalone battery/link-statistics test packets are retired. Production sends
-battery capacity and errors in the header. Board monitoring and power control
-continue independently.
+Each record starts at ID tag `40`. Repeat these groups within a packet:
 
-## Captured values by protocol
+| Tag | Value length | Meaning |
+| --- | --- | --- |
+| `40` | 4 | CAN ID, 29 bits right-justified, LE32 |
+| `41` | 1 | DLC 0-8; classic DLC 9-15 is clamped to eight |
+| `42` | DLC | Captured data; omitted for RTR or DLC zero |
+| `43` | 2 | FPGA flags and loss status |
+| `44` | 4 | Timestamp in CAN bit times, LE32 |
 
-| Protocol | Value bytes |
-| --- | --- |
-| Unselected `FF` | Captured values from the active source; protocol identity has not been received |
-| I2C `00` | Captured data bytes; compact START/address/STOP tokens are consumed internally |
-| SPI `01` | Raw sample bytes, with no chip-select or mode fields |
-| DIO `02` | Sampled digital state; the current P1.10 record adapter sends `02` for high, `00` for low (bit 1), without edge counts/timestamps |
-| CAN `03` | Concatenated data fields in record order; classic DLC is clamped to eight bytes; RTR and DLC-zero records contribute no bytes |
-| UART `04` | Received bytes in arrival order across channels, including the received `00` for break |
+FPGA flags in `43` byte 0: bit7 IDE, bit6 RTR, bit5 overload, bit4 ACK OK,
+bit3 CRC OK, bits0-2 capture error code. Byte 1: bit0 record dropped, bit1 link
+dropped. The RTR bit distinguishes remote frames with nonzero DLC but no data.
+An optional `03 02 <dropped-record count LE16>` Overflow TLV precedes groups.
+DLC-zero/RTR records retain their ID/DLC/status/timestamp and remain decodable.
+Whole record groups stay together when batching packets.
 
-Record adapters still inspect FPGA metadata internally for parsing and error
-flags. CAN IDs, record boundaries, UART channel identity, baud and device timing
-cannot be recovered from this values-only format. Packet boundaries are batching
-boundaries and do not identify CAN frames or UART messages. Empty CAN records
-can produce a selected-protocol header with length zero; errors still apply.
+Example, 95%, ID `123`, DLC 8, data `11 22 33 44 55 66 77 88`, ACK/CRC OK,
+timestamp `00012345`:
 
-After selection, the current raw FPGA build labels its samples as SPI. Changing the app selector
-sends a command; it does not prove the FPGA switched or define another raw decoder.
-A records build recognizes CAN/UART/DIO input records and emits their captured
-values with the matching protocol code. Matching FPGA selector support is required.
+```text
+5F 00 00 03 1D 40 04 23 01 00 00 41 01 08 42 08 11 22 33 44 55 66 77 88 43 02 18 00 44 04 45 23 01 00
+```
+
+Length `1D` counts all 29 bytes after the five-byte header; total size is 34.
+
+## UART payload (`04`)
+
+Each run starts at channel tag `52`. Channel changes, loss, framing/break flags,
+idle gaps or packet limits start a new group:
+
+| Tag | Value length | Meaning |
+| --- | --- | --- |
+| `52` | 1 | Channel: 0 RS-232 RX, 1 RS-232 TX, 2 RS-485, 3 probe P1.9 |
+| `50` | 4 | Configured baud, LE32 |
+| `54` | 4 | First byte's timestamp in microseconds, LE32 |
+| `51` | variable | Captured bytes for this channel/run |
+| `53` | 1 | Optional status: bit0 framing error, bit1 break, bit2 prior record loss |
+
+The optional Overflow TLV is the same as CAN. Interleaved channels stay distinct;
+receivers must not merge bytes from different channels into one serial stream.
+A break carries the received `00` byte plus the break flag.
+
+Example, 57%, channel 0, 115200 baud, timestamp 10000 us, ASCII `AT`:
+
+```text
+39 00 00 04 13 52 01 00 50 04 00 C2 01 00 54 04 10 27 00 00 51 02 41 54
+```
+
+## Other payloads
+
+- SPI `01`: captured sample bytes, no inner tags or SPI settings.
+- I2C `00`: captured data bytes; the compact parser consumes START/address/STOP tokens internally.
+- DIO `02`: sampled states; current P1.10 adapter emits `02` high or `00` low (bit 1).
+- Unknown `FF`: opaque payload; preserve it without attempting record decoding.
+
+Standalone battery/link-statistics test packets are retired; production battery
+and errors travel in the common header. Board monitoring/power control continue.
 
 ## Error indicators
 
@@ -119,7 +140,7 @@ FPGA/link errors, not a new FPGA register or a change to the SPI frame header.
 | `80` | Reserved; currently zero |
 
 These bit assignments integrate the supplied `message.txt` error tables. Its
-six-byte header and inner-TLV description is superseded by the five-byte layout above.
+six-byte envelope is superseded by the five-byte layout above.
 
 MCU whole-byte error `FF`: **no data type protocol received**. Check this value
 before decoding individual MCU bits.
@@ -135,44 +156,22 @@ The MCU cannot report errors occurring inside the receiving phone application
 without an application feedback channel. The third byte currently describes
 microcontroller/firmware errors observable on the PCB.
 
-## Examples and sizes
+## Capacity and receiver compatibility
 
-SPI at 57%, no errors, captured bytes `34 12 CD AB`:
+The header is still five bytes and payload capacity is 239 bytes. SPI uses even
+chunks up to 238 sample bytes (243 total, ATT MTU >= 246). Eight DLC-8 CAN groups
+fit in 237 bytes, or 241 with Overflow. A UART run without status can contain 222
+data bytes plus 17 bytes of record metadata (244 total, ATT MTU >= 247).
 
-```text
-39 00 00 01 04 34 12 CD AB
-```
+The visualizer decodes CAN/UART records into their views and `can.csv`/`uart.csv`.
+It also logs each complete current payload to `values.csv`, including unknown
+protocol data and empty heartbeats. Those rows retain protocol, packet index and
+header status, so CSV replay restores each packet exactly and avoids duplicating
+its decoded metadata rows. The local packet index is not a wire sequence number.
 
-CAN at 95%, no errors, eight captured data bytes:
-
-```text
-5F 00 00 03 08 11 22 33 44 55 66 77 88
-```
-
-UART at 57%, FPGA CRC error `04`, MCU BLE failure `08`, received ASCII `AT`:
-
-```text
-39 04 08 04 02 41 54
-```
-
-All packets are **5 + value length** bytes. Capacity is 239 value bytes. The raw
-SPI path uses even chunks of at most 238 bytes to keep 16-bit samples together
-(243 bytes total, requiring ATT MTU at least 246). CAN batching preserves whole
-data fields: 29 eight-byte fields fit in 237 bytes. UART can fill all 239 bytes.
-
-## Receiver and capture compatibility
-
-The bundled visualizer uses this format for live BLE, displays captured values
-in hex/ASCII, and logs one row per current packet to `values.csv`, including
-empty defaults. Rows retain protocol, raw values, packet index and all header
-status fields; `csv2replay.py` rebuilds these packets byte for byte. The packet
-index is local to the receiver and cannot detect loss before reception.
-
-Archived SB v1/v2 captures retain their TLV decoders and metadata views. They
-start with `53 42`; current packets may coincidentally start with those bytes.
-Automatic replay refuses packets valid in both formats. Use `--packet-format
-legacy` for old unlabelled archives or `--packet-format status` for current raw
-packets. New raw captures label their format outside the wire bytes. Existing
-captures made with the superseded six-byte or five-byte-plus-inner-TLV formats
-must be converted or opened with their matching old decoder; they are not the
-current values-only format.
+Archived SB v1/v2 captures keep their original decoders. Automatic replay rejects
+ambiguous packets valid as both old and current formats; use `--packet-format
+legacy` for unlabelled archives or `--packet-format status` for current packets.
+New captures label their format outside the wire bytes. Earlier values-only CAN
+and UART captures need their matching old decoder: record metadata cannot be
+reconstructed after it has been discarded.

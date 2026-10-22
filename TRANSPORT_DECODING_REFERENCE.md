@@ -2,23 +2,24 @@
 
 This document is the byte-level decoding reference for the app side.
 
-**Current firmware emits a five-byte header and captured values only:**
-`[battery] [FPGA errors] [MCU errors] [protocol] [value length] [captured bytes...]`.
-See [STATUS_TLV_PACKET_FORMAT.md](docs/STATUS_TLV_PACKET_FORMAT.md) for exact
-layout, error codes, examples and data packing. Byte 4 counts only bytes starting
-at byte 5. The body contains no inner TLV type/length bytes or record metadata.
-CAN IDs, UART channel/baud, timestamps and SPI settings are omitted.
+**Current firmware keeps the five-byte header with one length byte:**
+`[battery] [FPGA errors] [MCU errors] [protocol] [payload length] [payload...]`.
+Byte 4 counts all payload bytes, including CAN/UART record tags and metadata.
+CAN keeps ID, DLC, data, status and timestamp groups; UART keeps channel, baud,
+timestamp, data and optional status groups. Other adapters keep captured values.
+See [STATUS_TLV_PACKET_FORMAT.md](docs/STATUS_TLV_PACKET_FORMAT.md) for the current
+layout, record tables, examples and sizes. No extra Transport Type TLV is sent.
 
-Before selection: `[battery] [FPGA errors] FF FF [length] [captured bytes...]`.
-Both length and values are sent, while protocol and MCU error remain `FF`.
-MCU `FF` means "no data type protocol received" and is a whole-byte sentinel,
-not a claim that data is absent. A header-only `FF FF 00` heartbeat also repeats
-once per second until a selector is sent on MOSI. See
+Before selection, protocol and MCU error remain `FF` while length/payload can be
+nonempty. MCU `FF` means "no data type protocol received". A header-only heartbeat
+also repeats once per second. Successful SET_MODE filters actual source packets;
+only the selected protocol reaches BLE. Commands and one-byte compatibility
+selectors share UUID 0012 and PR #3's command/reply protocol. See
 [BLE_CONTROL_PROTOCOL.md](docs/BLE_CONTROL_PROTOCOL.md).
 
-The visualizer displays/logs current raw values and also reads archived v1/v2
-captures. All TLV tables below are **historical**, including their IDs, settings
-and timestamps; current firmware does not send those fields.
+The visualizer supports current CAN/UART metadata, raw values and archived v1/v2
+captures. CAN/UART payload tags in the historical tables below still describe the
+record groups, while their old outer headers are archive-only.
 
 The header tables and wire examples below describe **version 1 captures**.
 They are retained for replay and compatibility. A version 1 frame has:

@@ -60,29 +60,29 @@ static void check_protocol_selection(void)
         assert(sb_wire_write_header(packet, sizeof(packet), protocol, SB_STREAM_FLAG_DROPPED, 0));
         packet[1] = SB_FPGA_ERROR_DROPPED;
         memcpy(packet + 5, values, sizeof(values));
-        assert(sb_wire_prepare_notification(packet, sizeof(packet), SB_BUS_NONE, &status));
+        assert(sb_wire_prepare_notification(packet, sizeof(packet), false, &status));
         const uint8_t unknown_header[] = {0x39, 0x14, 0xFF, 0xFF, 0xEF};
         assert(memcmp(packet, unknown_header, sizeof(unknown_header)) == 0);
         assert(memcmp(packet + 5, values, sizeof(values)) == 0);
-        assert(!sb_wire_prepare_notification(packet, sizeof(packet), SB_BUS_CAN, &status));
+        assert(!sb_wire_prepare_notification(packet, sizeof(packet), true, &status));
 
         // A valid selection exposes the encoder's actual protocol and error
         // bits, without changing any length or captured byte.
         assert(sb_wire_write_header(packet, sizeof(packet), protocol, SB_STREAM_FLAG_DROPPED, 0));
-        assert(sb_wire_prepare_notification(packet, sizeof(packet), SB_BUS_CAN, &status));
+        assert(sb_wire_prepare_notification(packet, sizeof(packet), true, &status));
         const uint8_t known_header[] = {0x39, 0x04, 0x48, protocol, 0xEF};
         assert(memcmp(packet, known_header, sizeof(known_header)) == 0);
         assert(memcmp(packet + 5, values, sizeof(values)) == 0);
     }
     // Binary data can accompany FF directly, even if it resembles old tags.
     uint8_t unknown[] = {0xFF, 0, 0xFF, 0xFF, 4, 0, 0xFF, 1, 1};
-    assert(sb_wire_prepare_notification(unknown, sizeof(unknown), SB_BUS_NONE, &status));
+    assert(sb_wire_prepare_notification(unknown, sizeof(unknown), false, &status));
     const uint8_t expected[] = {0x39, 4, 0xFF, 0xFF, 4, 0, 0xFF, 1, 1};
     assert(memcmp(unknown, expected, sizeof(expected)) == 0);
     unknown[4]--;
-    assert(!sb_wire_prepare_notification(unknown, sizeof(unknown), SB_BUS_NONE, &status));
-    assert(!sb_wire_prepare_notification(NULL, sizeof(unknown), SB_BUS_NONE, &status));
-    assert(!sb_wire_prepare_notification(unknown, 4, SB_BUS_NONE, &status));
+    assert(!sb_wire_prepare_notification(unknown, sizeof(unknown), false, &status));
+    assert(!sb_wire_prepare_notification(NULL, sizeof(unknown), false, &status));
+    assert(!sb_wire_prepare_notification(unknown, 4, false, &status));
 }
 
 int main(void)

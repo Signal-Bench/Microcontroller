@@ -117,6 +117,31 @@ void sbb_i2c_unlock(void);
  */
 void sbb_set_report_sink(const sbb_report_sink_t *sink);
 
+/* Outcome of a remote (BLE POWER_OFF) power-off request, as predicted when it is made. */
+typedef enum {
+    SBB_POWEROFF_OUTCOME_OFF_NOW = 0,     /* RUN on battery: blink 3x, then KILL */
+    SBB_POWEROFF_OUTCOME_LOOKS_OFF = 1,   /* RUN, USB holds the rail: blink 3x, then CHGDISP */
+    SBB_POWEROFF_OUTCOME_ALREADY_OFF = 2, /* already CHGDISP: no-op */
+} sbb_poweroff_outcome_t;
+
+/**
+ * Request the power-button short-press power-off from another task (not an ISR).
+ * Never blocks: it only sets a flag that sbb_task picks up on its next top-level loop pass
+ * (<= 50 ms, or after a running gauge sequence finishes; never in the middle of one).
+ * sbb_task then runs exactly the RUN-mode tap path (EVT "BTN REMOTE_OFF", then "POWEROFF",
+ * ring blinks 3 times, CHGDISP on USB / KILL on battery), independent of
+ * CONFIG_SBB_POWEROFF_ON_SHORT_PRESS. In CHGDISP it is a no-op.
+ * outcome (may be NULL) receives the prediction from the current snapshot.
+ * Returns ESP_OK (accepted, or no-op when already looking off),
+ *         ESP_ERR_NOT_FINISHED if a remote request is pending or running, or sbb_task is in
+ *         any power-off path (tap, hold, SOCF, USB-out kill) (busy),
+ *         ESP_ERR_INVALID_STATE before sbb_init().
+ */
+esp_err_t sbb_request_power_off(sbb_poweroff_outcome_t *outcome);
+
+/** True while a remote power-off request is pending or running, or sbb_task is in any power-off path. */
+bool sbb_power_off_pending(void);
+
 #ifdef __cplusplus
 }
 #endif

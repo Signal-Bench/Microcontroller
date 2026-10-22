@@ -77,15 +77,16 @@ menu "SignalBench FPGA SPI Live Bring-up"
             bool "Raw samples, forwarded as SPI captured values (spi_frame_stream test counter)"
 
         config SIGNALBENCH_FPGA_PAYLOAD_RECORDS
-            bool "Sniffer records (CAN 20 B + UART 8 B + counter 12 B), decoded into CAN / UART / DIO captured values"
+            bool "Sniffer records (CAN 20 B + UART 8 B + counter 12 B), decoded into CAN / UART records and DIO values"
             help
                 validation/battery_can_chain/CONTRACT.md sections 1, 2, 4, 5, 7.
                 Edge-counter records (0xE7 ... 0x7E, P1.10) become digital
                 level samples in protocol 0x02 (DIO). CAN records (0xAA ...
-                0x55) contribute only their data fields to protocol 0x03;
-                UART records (0xC5 ... 0x5A) contribute only received bytes
-                to protocol 0x04. No IDs, channels, baud, timestamps or inner
-                TLV tags are sent. Alignment is length-by-marker; misaligned
+                0x55) become ID/DLC/data/status/timestamp groups in protocol
+                0x03; UART records (0xC5 ... 0x5A) become channel/baud/timestamp/
+                data/status runs in protocol 0x04. Per-record TLVs are retained
+                so interleaved sniffers remain decodable. Alignment is by marker/length;
+                misaligned
                 input is resynchronised. Loss/errors use the header error
                 bytes. The test-counter check is forced off.
     endchoice
@@ -97,8 +98,9 @@ menu "SignalBench FPGA SPI Live Bring-up"
         default 9600
         help
             Retained for configuration compatibility. The FPGA decodes at its
-            own build-time baud. The current values-only BLE format omits baud
-            and channel metadata; this value does not affect capture decoding.
+            own build-time baud. The current CAN/UART BLE format retains baud
+            and channel metadata; this value labels record runs and controls
+            their gap grouping.
 
     config SIGNALBENCH_FPGA_UART1_BAUD
         int "UART channel 1 baud (RS-232 TX_IN, P1.8) - must match FPGA UART1_BAUD"
@@ -120,7 +122,7 @@ menu "SignalBench FPGA SPI Live Bring-up"
         help
             Probe UART, P1.9 (PROBE1 -> U19 -> FPGA pin 32), CONTRACT.md 7.1.
             Retained for compatibility. The FPGA sets the capture baud; this
-            field is not transmitted in the current values-only BLE format.
+            field labels the channel-3 record runs in the BLE payload.
 
     choice SIGNALBENCH_FPGA_SPI_PIN_PROFILE
         prompt "FPGA SPI pin profile"
@@ -223,7 +225,8 @@ menu "SignalBench FPGA SPI Live Bring-up"
             help
                 Clock raw data from the FPGA and wrap each read in a complete
                 SignalBench frame. Preserve all bytes, including 00, FF, CR,
-                LF, and periods. App selectors use a separate one-byte MOSI transfer.
+                LF, and periods. Raw builds forward SET_MODE using a separate
+                one-byte MOSI transfer.
 
         config SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX
             bool "Raw SPI RX bytes as hex"

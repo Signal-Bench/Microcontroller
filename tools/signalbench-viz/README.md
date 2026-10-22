@@ -1,23 +1,25 @@
 # SignalBench CAN/UART visualizer and battery-test replay (Windows, BLE)
 
-Current live firmware sends battery percentage and FPGA/MCU error bytes in the
-five-byte header of each data packet: `[battery] [FPGA errors] [MCU errors]
-[protocol] [value byte length]`, followed only by captured bus bytes.
-The default Captured values view shows hex/ASCII and logs `values.csv`.
-IDs, baud, channels, timestamps and other metadata are omitted from current packets. The error-bit assignments
-from `message.txt` are decoded into descriptions in the top bar and event log;
-MCU `FF` remains "no data type protocol received". Standalone battery and battery-plus-link-statistics
-packets are retired. See [the current format](../../docs/STATUS_TLV_PACKET_FORMAT.md).
-Battery voltage/current plots, SOCF timing, and battery-run summaries below
-apply to archived test captures that contain the old Battery TLV. Live prefix
-capacity and error indicators appear in the top bar, CSV rows, and summary.
+Current firmware keeps `[battery] [FPGA errors] [MCU errors] [protocol] [length]`
+as a five-byte header, with one length byte. The length counts all following
+payload bytes. CAN payloads retain per-record IDs/DLCs/data/status/timestamps;
+UART retains channel/baud/timestamp/data/status runs, so current traffic can be
+decoded in the CAN and UART views. SPI/I2C/DIO and unselected `FF` packets keep
+captured/opaque values. The Captured values view and `values.csv` retain every
+current payload too, including its metadata and header status.
 
-The archived-capture views implement CONTRACT.md sections 3 to 5: CAN, plus UART sniffing on RS-232 RX (P1.7), RS-232 TX
-(P1.8) and RS-485 (P1.3/4). Connects to BLE device `BenchTop`, subscribes to
-characteristic `00000011-5f88-1eb5-3d4a-427c9f2bd15a` (service `...0010-...`, same UUIDs as
-`firmware/integration/main/main.c` and `validation/tools/sbt.py ble`), parses SB frames
-(CONTRACT.md sections 2, 4 and 5), plots VBAT / current / SOC / CAN frames per second / UART
-bytes per second against elapsed time, and logs everything to CSV.
+MCU `FF` still means "no data type protocol received"; protocol `FF` can have
+nonempty values. SET_MODE filters outgoing source protocols through the single
+PR #3 command channel. See [data format](../../docs/STATUS_TLV_PACKET_FORMAT.md)
+and [control protocol](../../docs/BLE_CONTROL_PROTOCOL.md).
+
+Battery voltage/current and SOCF plots apply to archived Battery TLV captures;
+production carries capacity/errors in the common header. The error assignments
+from `message.txt` are decoded into descriptions in the top bar and event log.
+BLE device `BenchTop` uses data UUID `00000011-5f88-1eb5-3d4a-427c9f2bd15a`;
+Command is 0012 and Reply 0013 on the same service. Current CAN/UART and archived
+metadata appear in their CSVs; raw packet rows enable exact replay without
+creating duplicate CAN/UART packets.
 
 WSL has no Bluetooth, so this runs on the **Windows host**. The deployed copy is at
 `C:\Users\Charles\signalbench-viz\`, with its venv in `.venv` (Python 3.14.6, bleak 3.0.2,
@@ -62,8 +64,8 @@ row being written.
 |---|---|
 | `values.csv` | Current packets: host_time, elapsed_s, protocol, nbytes, hex, ascii; one row per packet including empty defaults, plus header status columns |
 | `battery.csv` | Archived captures only: host_time, elapsed_s, sb_seq, uptime_ms, vbat_mV, current_mA, soc_pct, rm_mAh, fcc_mAh, gauge_flags, state, state_name. Fields the gauge could not read (0xFFFF / 0x7FFF / 0xFF) are left **empty**. |
-| `can.csv` | Archived captures only: one row per CAN record: id_hex (3 hex digits for standard IDs, 8 for extended), ext, rtr, dlc, data_hex, fpga_flags, ack_ok, crc_ok, overload, err + err_name, rec_dropped, link_dropped, fpga_ts_bits, **ts_unwrapped**, sb_overflow |
-| `uart.csv` | Archived captures only: one row per UART run: host_time, elapsed_s, sb_seq, chan, chan_label (`RS-232 RX (P1.7)` / `RS-232 TX (P1.8)` / `RS-485 (P1.3/4)`), ts_us, **ts_us_unwrapped**, nbytes, hex, ascii (non-printables shown as `.`), status, framing_err, break, dropped, baud |
+| `can.csv` | One row per CAN record (current or archived): id_hex (3 hex digits for standard IDs, 8 for extended), ext, rtr, dlc, data_hex, fpga_flags, ack_ok, crc_ok, overload, err + err_name, rec_dropped, link_dropped, fpga_ts_bits, **ts_unwrapped**, sb_overflow |
+| `uart.csv` | One row per UART run (current or archived): host_time, elapsed_s, sb_seq, chan, chan_label (`RS-232 RX (P1.7)` / `RS-232 TX (P1.8)` / `RS-485 (P1.3/4)`), ts_us, **ts_us_unwrapped**, nbytes, hex, ascii (non-printables shown as `.`), status, framing_err, break, dropped, baud |
 | `events.csv` | run_start, connect / disconnect (with address and MTU), uart_baud (the first baud seen per channel, and any change), `socf_shutdown` (each state-2 frame), `socf_aborted` (a later battery frame with state other than 2, such as USB plugged in), `device_reboot` (uptime_ms went backwards), `ble_lost_final` (first disconnect after the SOCF frame), parse_error (first 1000), notes, run_end |
 | `summary.txt` / `summary.json` | Run start, SOCF frame time, final BLE loss, runtime h:mm:ss, device uptime at SOCF, start and end VBAT/SOC, and counts |
 | `raw.jsonl` | Only written with `--capture auto`: every notification as `{"t","ev":"rx","hex"}`, plus connect/disconnect lines. Pass it to `--replay`. |
@@ -104,7 +106,7 @@ boots on battery at the start of the test.
 - **Top bar:** the connection badge (SCANNING, CONNECTING, CONNECTED, RECONNECTING,
   DISCONNECTED, NOT FOUND or BT ERROR), the time since the last packet, battery
   percentage and FPGA/MCU error bytes when available, and the run folder.
-- **Protocol picker (left):** Captured values (current packets) | CAN (archive) | RS-232 RX (P1.7) | RS-232 TX (P1.8) | RS-485 (P1.3/4) |
+- **Protocol picker (left):** Captured values | CAN | RS-232 RX (P1.7) | RS-232 TX (P1.8) | RS-485 (P1.3/4) |
   Battery. Each row has an activity LED (green means data in the last 1.5 s, amber means new
   errors in the last 2 s) and live counts. Clicking a row shows that protocol. **Every
   protocol is parsed and logged all the time; only the selected view is rendered.**
@@ -161,7 +163,8 @@ boots on battery at the start of the test.
 ## Parser rules (`sb_parse.py`, pure, standard library only)
 
 - Live BLE uses `[battery] [FPGA errors] [MCU errors] [protocol] [value length]`,
-  then exactly that many captured bytes, with no inner TLV tags or metadata.
+  then exactly that many payload bytes. CAN/UART contain record TLVs; other
+  captured-value adapters stay opaque.
   The maximum packet size is 244 bytes. See
   [the current wire format](../../docs/STATUS_TLV_PACKET_FORMAT.md).
 - There is no magic/version/sequence in current packets. Protocol `FF` requires
@@ -175,17 +178,17 @@ boots on battery at the start of the test.
 - Replay defaults to automatic detection and honors format labels in new raw
   captures. For ambiguous unlabelled files use `--packet-format status` or
   `--packet-format legacy`. Explicit selection overrides capture labels.
-- For archived packets only, a CAN record group starts with 0x40, followed by 0x41/0x42/0x43/0x44. The parser checks
+- A CAN record group starts with 0x40, followed by 0x41/0x42/0x43/0x44. The parser checks
   that the data length equals the DLC, or is 0 for RTR. A DLC of 9 to 15 is accepted with
   8 data bytes.
 - Archived Battery 0xB0 is 16 bytes, unpacked as `<IHhBHHHB`.
-- An archived UART run group starts with 0x52 (channel). 0x50 baud follows inside the group
+- A UART run group starts with 0x52 (channel). 0x50 baud follows inside the group
   (section 5). A legacy top-level 0x50 (section 4) is tolerated and applies to any run that
   has none of its own. Then come 0x54 (µs timestamp, optional), 0x51 (data, required and
   non-empty, at most once per run) and 0x53 (status, absent means 0).
 - Channel 3 is reserved but accepted, because the firmware encoder can emit it with baud 0.
   It is logged to `uart.csv` and counted, but gets no view. A channel above 3 is rejected.
-- In archived packets, unknown TLV types, and TLVs of an unknown transport, are skipped and counted.
+- In CAN/UART and archived packets, unknown TLV types, and TLVs of an unknown transport, are skipped and counted.
 - Each current BLE notification must contain exactly one packet; notification
   boundaries are preserved in raw captures. Only archived v1/v2 frames can be
   split when concatenated, using their old total-length fields.

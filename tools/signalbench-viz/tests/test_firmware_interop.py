@@ -80,19 +80,27 @@ def test_parse_firmware_encoder_output(tmp_path):
     assert all(bytes.fromhex(line)[4] == len(bytes.fromhex(line)) - 5 and len(bytes.fromhex(line)) <= 244 for line in lines)
 
     f = sb.parse_frame(bytes.fromhex(lines[0]))
-    assert f.seq is None and f.flags == sb.HDR_DROPPED and f.overflow == 0
+    assert f.seq is None and f.flags == 3 and f.overflow == 300
     assert f.battery_pct is None and f.fpga_errors == 0x50 and f.mcu_errors == 0x40
-    assert f.payload == bytes.fromhex("11 22 33 44 55 66 77 88 00 01 02 03 04 05 06 07")
-    assert not f.can and not f.unknown_tlvs
+    assert [(r.can_id, r.dlc, r.data, r.rtr, r.err, r.rec_dropped, r.link_dropped, r.timestamp) for r in f.can] == [
+        (0x123, 8, bytes.fromhex("11 22 33 44 55 66 77 88"), False, 0, False, True, 0x12345),
+        (0x18FF50E5, 0, b"", False, 0, True, True, 0xDEADBEEF),
+        (0x456, 4, b"", True, 3, False, True, 7),
+        (0x7FF, 8, bytes(range(8)), False, 4, False, True, 9),
+    ]
     f2 = sb.parse_frame(bytes.fromhex(lines[1]))
-    assert len(f2.raw) == 5 and f2.payload == b"" and f2.flags == sb.HDR_DROPPED
+    assert len(f2.can) == 1 and f2.can[0].dlc == 0 and f2.can[0].extended
+    assert f2.can[0].rec_dropped and not f2.can[0].link_dropped
     u = sb.parse_frame(bytes.fromhex(lines[2]))
-    assert u.transport == sb.TR_UART and u.payload == b"AT\rOK\x00~"
-    assert u.fpga_errors == 0x50 and u.mcu_errors == 0x40 and not u.uart
+    assert u.transport == sb.TR_UART and u.fpga_errors == 0x50 and u.mcu_errors == 0x40
+    assert [(r.chan, r.baud, r.ts_us, r.data, r.status) for r in u.uart] == [
+        (0, 115200, 10000, b"AT\r", 0), (1, 115200, 20000, b"OK", sb.UART_ST_FRAMING),
+        (2, 19200, 30000, b"\x00", sb.UART_ST_BREAK), (0, 115200, 40000, b"~", sb.UART_ST_DROPPED),
+    ]
     battery = sb.parse_frame(bytes.fromhex(lines[3]))
     assert len(battery.raw) == 45 and battery.transport == sb.TR_SYSTEM
     assert battery.battery_pct == 57 and battery.battery is None
-    assert len(battery.payload) == 40  # test-only measurement + stats values
+    assert len(battery.payload) == 40
     assert len(bytes.fromhex(lines[4])) == 21
     counter = sb.parse_frame(bytes.fromhex(lines[5]))
     assert len(counter.raw) == 6 and counter.transport == sb.TR_DIO and counter.flags == 2

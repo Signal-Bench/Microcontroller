@@ -35,7 +35,7 @@ COLORS = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b", "#e3
 STATE_COLORS = {"CONNECTED": "#2e8b57", "SCANNING": "#b8860b", "CONNECTING": "#b8860b",
                 "RECONNECTING": "#b8860b", "NOT FOUND": "#b8860b", "DISCONNECTED": "#c0392b",
                 "BT ERROR": "#c0392b", "REPLAY": "#4169e1", "REPLAY DONE": "#4169e1"}
-PROTOCOLS = [("VALUES", "Captured values"), ("CAN", "CAN (archive)"), ("U0", sb.UART_CHANNELS[0]), ("U1", sb.UART_CHANNELS[1]),
+PROTOCOLS = [("VALUES", "Captured values"), ("CAN", "CAN"), ("U0", sb.UART_CHANNELS[0]), ("U1", sb.UART_CHANNELS[1]),
              ("U2", sb.UART_CHANNELS[2]), ("BAT", "Battery")]
 
 

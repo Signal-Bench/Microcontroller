@@ -1,5 +1,6 @@
 #include "signalbench_stream_manager.h"
 
+#include <stdatomic.h>
 #include "esp_log.h"
 #include "sdkconfig.h"
 
@@ -26,7 +27,7 @@ static const sb_stream_driver_t *s_drivers[SB_BUS_COUNT];
 static sb_bus_type_t s_active = SB_BUS_SPI;
 static sb_bus_type_t s_fpga_protocol = SB_BUS_NONE;
 static bool s_initialized;
-static bool s_enabled = true;
+static atomic_bool s_enabled = true;
 static sb_stream_output_t s_output;
 
 const char *sb_bus_type_to_str(sb_bus_type_t type)
@@ -155,4 +156,9 @@ esp_err_t sb_stream_manager_set_fpga_protocol(sb_bus_type_t type)
     s_fpga_protocol = type;
     ESP_LOGI(TAG, "FPGA protocol request transmitted: %s (no FPGA confirmation)", sb_bus_type_to_str(type));
     return err;
+}
+
+bool sb_stream_manager_get_enable(void)
+{
+    return s_enabled;
 }

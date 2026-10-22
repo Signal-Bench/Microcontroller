@@ -7,7 +7,7 @@
 
 // One BLE notification: battery %, FPGA errors, MCU errors, protocol, value length,
 // then value bytes. Length counts only the bytes after the five-byte header.
-// Only captured bytes follow: no magic, version, sequence or inner TLV tags.
+// CAN/UART payloads retain record TLVs; other streams carry captured values.
 #define SB_WIRE_PREFIX_LEN 3u
 #define SB_WIRE_PROTOCOL_OFFSET 3u
 #define SB_WIRE_LENGTH_OFFSET 4u
@@ -66,17 +66,17 @@ static inline bool sb_wire_apply_status(uint8_t *out, size_t frame_len,
 // MCU sentinel. After selection, retain the encoder's actual protocol; an old
 // unselected heartbeat must not be sent after a command has completed.
 static inline bool sb_wire_prepare_notification(uint8_t *out, size_t frame_len,
-                                                sb_bus_type_t selected_protocol,
+                                                bool protocol_received,
                                                 const sb_wire_status_t *status)
 {
     if (out == NULL || frame_len < SB_WIRE_HEADER_LEN ||
-        (selected_protocol != SB_BUS_NONE && out[SB_WIRE_PROTOCOL_OFFSET] == SB_BUS_NONE)) {
+        (protocol_received && out[SB_WIRE_PROTOCOL_OFFSET] == SB_BUS_NONE)) {
         return false;
     }
     if (!sb_wire_apply_status(out, frame_len, status)) {
         return false;
     }
-    if (selected_protocol == SB_BUS_NONE) {
+    if (!protocol_received) {
         out[SB_WIRE_PROTOCOL_OFFSET] = SB_BUS_NONE;
         out[2] = SB_MCU_ERROR_NO_PROTOCOL;
     }

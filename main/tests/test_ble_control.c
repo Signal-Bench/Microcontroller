@@ -7,10 +7,11 @@
 
 #include "stubs/test_platform.h"
 #include "../signalbench_ble_control.c"
+#include "../signalbench_ble_control_proto.c"
 #include "../fpga_spi_live/signalbench_fpga_spi_control.c"
 #include "../signalbench_wire_format.h"
 
-typedef struct { size_t count, capacity, size; uint8_t items[8][16]; } mock_queue_t;
+typedef struct { size_t count, capacity, size; uint8_t items[8][32]; } mock_queue_t;
 static bool fail_queue, fail_task, mutex_busy, locked;
 static unsigned spi_calls, notify_calls, response_calls, select_calls;
 static unsigned unavailable_polls, fail_notifies;
@@ -20,7 +21,10 @@ static esp_err_t spi_error;
 static esp_gatt_status_t response_status;
 static esp_gatt_rsp_t last_response;
 static spi_transaction_t last_transfer;
-static uint8_t last_notification[2];
+static uint8_t last_notification[SB_CTL_MAX_REPLY_LEN];
+static size_t last_notification_len;
+static bool stream_enabled = true;
+static unsigned poweroff_calls;
 static void (*delay_hook)(void);
 static int device_token, mutex_token;
 static unsigned idle_calls;
@@ -30,7 +34,7 @@ static uint8_t idle_packet[SB_WIRE_HEADER_LEN];
 
 QueueHandle_t xQueueCreate(UBaseType_t count, UBaseType_t size)
 {
-    assert(count <= 8 && size <= 16);
+    assert(count <= 8 && size <= 32);
     if (fail_queue) return NULL;
     mock_queue_t *q = calloc(1, sizeof(*q));
     assert(q != NULL);
@@ -102,10 +106,11 @@ esp_err_t esp_ble_gatts_send_indicate(esp_gatt_if_t gatts_if, uint16_t conn_id,
                                      uint16_t handle, uint16_t len, uint8_t *value,
                                      bool need_confirm)
 {
-    assert(gatts_if == 5 && conn_id == 7 && handle == 13 && len == 2 && !need_confirm);
+    assert(gatts_if == 5 && conn_id == 7 && handle == 13 && len >= 3 && len <= SB_CTL_MAX_REPLY_LEN && !need_confirm);
     if (fail_notifies) { --fail_notifies; return ESP_FAIL; }
     ++notify_calls;
-    memcpy(last_notification, value, 2);
+    memcpy(last_notification, value, len);
+    last_notification_len = len;
     return ESP_OK;
 }
 esp_err_t esp_ble_gatts_send_response(esp_gatt_if_t gatts_if, uint16_t conn_id,
@@ -120,11 +125,28 @@ esp_err_t esp_ble_gatts_send_response(esp_gatt_if_t gatts_if, uint16_t conn_id,
 }
 bool sb_bus_type_is_valid(sb_bus_type_t type) { return type >= SB_BUS_I2C && type < SB_BUS_COUNT; }
 
-static esp_err_t select_mode(sb_bus_type_t type)
+static sb_ctl_status_t select_mode(void *ctx, uint8_t type)
 {
+    (void)ctx;
     ++select_calls;
-    return sb_fpga_spi_send_mode(DEVICE, MUTEX, type);
+    const esp_err_t err = sb_fpga_spi_send_mode(DEVICE, MUTEX, (sb_bus_type_t)type);
+    return err == ESP_OK ? SB_CTL_ST_OK : err == ESP_ERR_NOT_SUPPORTED ? SB_CTL_ST_NOT_SUPPORTED : SB_CTL_ST_FAILED;
 }
+static bool get_enabled(void *ctx) { (void)ctx; return stream_enabled; }
+static void set_enabled(void *ctx, bool enabled) { (void)ctx; stream_enabled = enabled; }
+static sb_ctl_status_t set_baud(void *ctx, uint8_t channel, uint32_t baud)
+{ (void)ctx; (void)channel; (void)baud; return SB_CTL_ST_NOT_SUPPORTED; }
+static uint32_t get_baud(void *ctx, uint8_t channel) { (void)ctx; (void)channel; return 9600; }
+static sb_ctl_status_t board_status(void *ctx, sb_ctl_board_status_t *out)
+{ (void)ctx; memset(out, 0, sizeof(*out)); out->battery_pct = 57; return SB_CTL_ST_OK; }
+static sb_ctl_status_t poweroff_check(void *ctx, sb_ctl_poweroff_outcome_t *outcome)
+{ (void)ctx; *outcome = SB_CTL_POWEROFF_LOOKS_OFF; return SB_CTL_ST_OK; }
+static void poweroff(uint8_t outcome) { assert(outcome == SB_CTL_POWEROFF_LOOKS_OFF); ++poweroff_calls; }
+static const sb_ctl_platform_t platform = {
+    .select_source = select_mode, .get_stream_enabled = get_enabled, .set_stream_enabled = set_enabled,
+    .set_uart_baud = set_baud, .get_uart_baud = get_baud, .get_board_status = board_status,
+    .power_off_check = poweroff_check,
+};
 static void send_idle(void)
 {
     ++idle_calls;
@@ -181,23 +203,22 @@ static void read_value(uint16_t handle, uint16_t offset)
 static void test_initialization(void)
 {
     assert(sb_ble_control_get_protocol() == SB_BUS_NONE);
-    assert(sb_ble_control_init(NULL, send_idle) == ESP_ERR_INVALID_ARG);
+    assert(sb_ble_control_init(NULL, send_idle, poweroff) == ESP_ERR_INVALID_ARG);
     fail_queue = true;
-    assert(sb_ble_control_init(select_mode, send_idle) == ESP_ERR_NO_MEM);
+    assert(sb_ble_control_init(&platform, send_idle, poweroff) == ESP_ERR_NO_MEM);
     fail_queue = false; fail_task = true;
-    assert(sb_ble_control_init(select_mode, send_idle) == ESP_ERR_NO_MEM && s_queue == NULL);
+    assert(sb_ble_control_init(&platform, send_idle, poweroff) == ESP_ERR_NO_MEM && s_queue == NULL);
     fail_task = false;
-    assert(sb_ble_control_init(select_mode, send_idle) == ESP_OK);
-    assert(sb_ble_control_init(select_mode, send_idle) == ESP_ERR_INVALID_STATE);
-    sb_ble_control_set_handles(12, 11, 13, 14);
+    assert(sb_ble_control_init(&platform, send_idle, poweroff) == ESP_OK);
+    assert(sb_ble_control_init(&platform, send_idle, poweroff) == ESP_ERR_INVALID_STATE);
+    sb_ble_control_set_handles(12, 13, 14);
     connect_client();
     assert(sb_ble_control_get_protocol() == SB_BUS_NONE);
     control_poll();
     const uint8_t golden_idle[] = {0x39, 0x80, 0xFF, 0xFF, 0x00};
     assert(idle_calls == 1 && memcmp(idle_packet, golden_idle, sizeof(golden_idle)) == 0);
     read_value(13, 0);
-    assert(last_response.attr_value.len == 2 && last_response.attr_value.value[0] == 0xFF &&
-           last_response.attr_value.value[1] == 0xFF);
+    assert(last_response.attr_value.len == 0 && !sb_ble_control_has_protocol());
 }
 static void test_modes_and_copy(void)
 {
@@ -214,19 +235,19 @@ static void test_modes_and_copy(void)
         assert(select_calls == before + 1 && last_transfer.flags == SPI_TRANS_USE_TXDATA &&
                last_transfer.length == 8 && last_transfer.rxlength == 0 &&
                last_transfer.rx_buffer == NULL && last_transfer.tx_data[0] == golden_modes[i] && !locked);
-        assert(last_notification[0] == golden_modes[i] && last_notification[1] == SB_CONTROL_OK);
+        assert(last_notification_len == 3 && last_notification[0] == 0x82 && last_notification[1] == 0 && last_notification[2] == SB_CTL_ST_OK);
         assert(sb_ble_control_get_protocol() == (sb_bus_type_t)golden_modes[i]);
         const unsigned previous_idle = idle_calls;
         control_poll();
         assert(idle_calls == previous_idle); // No empty defaults after a valid selection.
         assert(!sb_ble_control_reply_pending());
     }
-    // Apps that already write to the original telemetry UUID are supported too.
+    // The data characteristic is no longer a second control endpoint.
     uint8_t can = 0x03;
-    esp_ble_gatts_cb_param_t p = command_write(&can); p.write.handle = 11; p.write.need_rsp = false;
+    esp_ble_gatts_cb_param_t p = command_write(&can); p.write.handle = 11;
     const unsigned before = response_calls;
-    write_event(&p); process_next();
-    assert(response_calls == before && last_transfer.tx_data[0] == 0x03);
+    write_event(&p);
+    assert(response_calls == before && ((mock_queue_t *)s_queue)->count == 0);
 }
 static void test_invalid_writes(void)
 {
@@ -234,9 +255,9 @@ static void test_invalid_writes(void)
     esp_ble_gatts_cb_param_t p = command_write(value);
     const unsigned before = select_calls;
     p.write.len = 0; write_event(&p); assert(response_status == ESP_GATT_INVALID_ATTR_LEN);
-    p.write.len = 2; write_event(&p); assert(response_status == ESP_GATT_INVALID_ATTR_LEN);
+    p.write.len = 21; write_event(&p); assert(response_status == ESP_GATT_INVALID_ATTR_LEN);
     p.write.len = 1; p.write.value = NULL; write_event(&p); assert(response_status == ESP_GATT_INVALID_ATTR_LEN);
-    p.write.value = value; value[0] = '3'; write_event(&p); assert(response_status == ESP_GATT_OUT_OF_RANGE);
+    p.write.value = value; value[0] = '3'; write_event(&p); assert(response_status == ESP_GATT_OK); process_next();
     value[0] = 3; p.write.offset = 1; write_event(&p); assert(response_status == ESP_GATT_INVALID_OFFSET);
     p.write.offset = 0; p.write.is_prep = true; write_event(&p); assert(response_status == ESP_GATT_REQ_NOT_SUPPORTED);
     p.write.is_prep = false; p.write.conn_id = 8; write_event(&p); assert(response_status == ESP_GATT_BUSY);
@@ -258,7 +279,7 @@ static void test_queue_and_sessions(void)
     assert(((mock_queue_t *)s_queue)->count == 0);
     control_execute(&in_flight);
     assert(select_calls == before && sb_ble_control_get_protocol() == SB_BUS_NONE);
-    read_value(13, 0); assert(last_response.attr_value.value[0] == 0xFF);
+    read_value(13, 0); assert(last_response.attr_value.len == 0);
     read_value(14, 0); assert(last_response.attr_value.value[0] == 0);
 }
 static void test_results_and_retry(void)
@@ -270,19 +291,18 @@ static void test_results_and_retry(void)
     unavailable_polls = 2; fail_notifies = 1;
     write_event(&p); process_next();
     assert(notify_calls == before + 1 && ticks >= 3);
-    read_value(13, 1); assert(last_response.attr_value.len == 1 && last_response.attr_value.value[0] == SB_CONTROL_OK);
-    read_value(13, 2); assert(response_status == ESP_GATT_OK && last_response.attr_value.len == 0);
-    read_value(13, 3); assert(response_status == ESP_GATT_INVALID_OFFSET);
-    read_value(11, 0); assert(response_status == ESP_GATT_OK && last_response.attr_value.len == 0);
+    read_value(13, 2); assert(last_response.attr_value.len == 1 && last_response.attr_value.value[0] == SB_CTL_ST_OK);
+    read_value(13, 3); assert(response_status == ESP_GATT_OK && last_response.attr_value.len == 0);
+    read_value(13, 4); assert(response_status == ESP_GATT_INVALID_OFFSET);
     spi_error = ESP_ERR_NOT_SUPPORTED;
-    write_event(&p); process_next(); assert(last_notification[1] == SB_CONTROL_NOT_SUPPORTED && !locked);
+    write_event(&p); process_next(); assert(last_notification[2] == SB_CTL_ST_NOT_SUPPORTED && !locked);
     spi_error = ESP_FAIL;
-    write_event(&p); process_next(); assert(last_notification[1] == SB_CONTROL_FAILED && !locked);
+    write_event(&p); process_next(); assert(last_notification[2] == SB_CTL_ST_FAILED && !locked);
     spi_error = ESP_OK;
     mutex_busy = true;
     const unsigned before_spi = spi_calls;
     write_event(&p); process_next();
-    assert(spi_calls == before_spi && last_notification[1] == SB_CONTROL_FAILED);
+    assert(spi_calls == before_spi && last_notification[2] == SB_CTL_ST_FAILED);
     mutex_busy = false;
 
     // Congestion is bounded; clients can still read the result after timeout.
@@ -290,13 +310,13 @@ static void test_results_and_retry(void)
     const TickType_t started = ticks;
     write_event(&p); process_next();
     assert(ticks - started == 200 && !sb_ble_control_reply_pending());
-    read_value(13, 0); assert(last_response.attr_value.value[0] == 4 && last_response.attr_value.value[1] == SB_CONTROL_OK);
+    read_value(13, 0); assert(last_response.attr_value.value[0] == 0x82 && last_response.attr_value.value[2] == SB_CTL_ST_OK);
     // A reconnect while a result is waiting must discard that old result.
     delay_hook = reconnect_client;
     const unsigned before_reconnect = notify_calls;
     write_event(&p); process_next();
     assert(notify_calls == before_reconnect && !sb_ble_control_reply_pending());
-    read_value(13, 0); assert(last_response.attr_value.value[0] == 0xFF);
+    read_value(13, 0); assert(last_response.attr_value.len == 0);
     sendable = 2;
 }
 static void test_spi_guards(void)
@@ -313,7 +333,8 @@ static void test_unselected_failures_and_payload(void)
     uint8_t value = 0xFF;
     esp_ble_gatts_cb_param_t p = command_write(&value);
     write_event(&p);
-    assert(response_status == ESP_GATT_OUT_OF_RANGE && sb_ble_control_get_protocol() == SB_BUS_NONE);
+    assert(response_status == ESP_GATT_OK && sb_ble_control_get_protocol() == SB_BUS_NONE);
+    process_next(); // Unknown legacy byte is ignored by the one protocol parser.
     value = 3;
     spi_error = ESP_FAIL;
     write_event(&p); process_next();
@@ -337,15 +358,58 @@ static void test_unselected_failures_and_payload(void)
     const unsigned disconnected_idle = idle_calls;
     control_poll(); assert(idle_calls == disconnected_idle);
 }
+static void test_framed_commands_and_filter(void)
+{
+    reconnect_client(); subscribe_result(true);
+    uint8_t command[] = {SB_CTL_OP_SET_MODE, 17, SB_BUS_CAN};
+    esp_ble_gatts_cb_param_t p = command_write(command); p.write.len = sizeof(command);
+    write_event(&p); process_next();
+    const uint8_t reply[] = {0x82, 17, 0};
+    assert(last_notification_len == sizeof(reply) && memcmp(last_notification, reply, sizeof(reply)) == 0);
+    const uint8_t can[] = {57,0,0,3,2,0,0};
+    const uint8_t uart[] = {57,0,0,4,2,0,0};
+    assert(sb_ble_control_forward_allowed(can, sizeof(can)));
+    assert(!sb_ble_control_forward_allowed(uart, sizeof(uart)));
+    assert(sb_ble_control_transport_forwarded(3) && !sb_ble_control_transport_forwarded(2));
+    assert(sb_ble_control_has_protocol());
+    uint8_t failed[] = {SB_CTL_OP_SET_MODE, 22, SB_BUS_UART};
+    p.write.value = failed; spi_error = ESP_FAIL; write_event(&p); process_next(); spi_error = ESP_OK;
+    assert(last_notification[2] == SB_CTL_ST_FAILED && sb_ble_control_get_protocol() == SB_BUS_CAN);
+    assert(sb_ble_control_forward_allowed(can, sizeof(can)) && !sb_ble_control_forward_allowed(uart, sizeof(uart)));
+    uint8_t pause[] = {SB_CTL_OP_STREAM_ENABLE, 18, 0};
+    p.write.value = pause; write_event(&p); process_next();
+    assert(!stream_enabled && last_notification[0] == 0x83 && last_notification[1] == 18);
+    reconnect_client();
+    assert(!stream_enabled && !sb_ble_control_has_protocol());
+    assert(sb_ble_control_forward_allowed(uart, sizeof(uart)));
+    subscribe_result(true);
+    uint8_t info[] = {SB_CTL_OP_GET_INFO, 19};
+    p.write.value = info; p.write.len = sizeof(info); write_event(&p); process_next();
+    assert(last_notification_len == 11 && last_notification[0] == 0x81 && last_notification[6] == 0xFF);
+    s_platform.records_build = true;
+    uint8_t all[] = {SB_CTL_OP_SET_MODE, 20, 0xFF};
+    p.write.value = all; p.write.len = sizeof(all); write_event(&p); process_next();
+    assert(last_notification[2] == 0 && sb_ble_control_has_protocol());
+    assert(sb_ble_control_forward_allowed(can, sizeof(can)) && sb_ble_control_forward_allowed(uart, sizeof(uart)));
+    s_platform.records_build = false;
+    uint8_t off[] = {SB_CTL_OP_POWER_OFF, 21, 0xA5};
+    p.write.value = off; write_event(&p); process_next();
+    assert(last_notification[0] == 0x87 && last_notification[1] == 21 && poweroff_calls == 1);
+    delay_hook = reconnect_client; // Disconnect during the post-reply power-off delay.
+    write_event(&p); process_next();
+    assert(poweroff_calls == 1 && !sb_ble_control_has_protocol());
+}
+
 int main(void)
 {
     test_initialization(); puts("PASS initialization and allocation failures");
-    test_modes_and_copy(); puts("PASS all five selectors, copied writes, legacy UUID, exact MOSI transaction");
+    test_modes_and_copy(); puts("PASS all five selectors, copied writes, one command channel, compatibility SET_MODE, exact MOSI transaction");
     test_invalid_writes(); puts("PASS invalid payloads, offsets, prepared writes, CCCD, connection checks");
     test_queue_and_sessions(); puts("PASS queue backpressure and stale-session cancellation");
     test_results_and_retry(); puts("PASS results, retry, timeout, disconnect, mutex and SPI failure handling");
     test_spi_guards(); puts("PASS SPI argument guards");
     test_unselected_failures_and_payload(); puts("PASS FF defaults with empty or populated values, protocol selection and reconnect/failure handling");
+    test_framed_commands_and_filter(); puts("PASS PR #3 framed commands, request IDs, filtering, pause persistence and ALL mode");
     vQueueDelete(s_queue);
     return 0;
 }

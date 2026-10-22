@@ -1,4 +1,5 @@
 #include "signalbench_fpga_spi_live.h"
+#include "signalbench_ble_control.h"
 
 #include <stdbool.h>
 #include <stdatomic.h>
@@ -818,7 +819,7 @@ static void rec_ingest(const sb_fpga_link_frame_t *frame, bool resynced, bool lo
 typedef enum { REC_KIND_CAN, REC_KIND_UART, REC_KIND_CTR } rec_kind_t;
 
 // Returns false if the output refused a frame (records stay queued).
-// Order: CAN, then UART, then counter (DIO) packets; captured bytes only.
+// Order: CAN, then UART, then counter (DIO); retain CAN/UART record metadata.
 // Each encoder reports packet loss using the error bytes in the header.
 static bool rec_send_queued(void)
 {
@@ -829,6 +830,15 @@ static bool rec_send_queued(void)
         const rec_kind_t kind = (s_rec.can_count > 0) ? REC_KIND_CAN :
                                 ((s_rec.uart_count > 0) ? REC_KIND_UART : REC_KIND_CTR);
 
+        const uint8_t protocol = kind == REC_KIND_CAN ? SB_CAN_TRANSPORT :
+                                 kind == REC_KIND_UART ? SB_UART_TRANSPORT : SB_DIO_TRANSPORT;
+        if (!sb_ble_control_transport_forwarded(protocol)) {
+            // Intentional filtering consumes the queue without marking capture loss.
+            if (kind == REC_KIND_CAN) s_rec.can_count = 0;
+            else if (kind == REC_KIND_UART) s_rec.uart_count = 0;
+            else s_rec.ctr_count = 0;
+            continue;
+        }
         if (!sb_frame_output_ready(&s_output)) {
             // Subscriber went away: discard, exactly like the raw path.
             rec_discard_queued();

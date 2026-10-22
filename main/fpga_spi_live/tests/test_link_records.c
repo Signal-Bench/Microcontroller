@@ -117,33 +117,39 @@ static void test_value_encoders(void)
     size_t packed = 0;
     sb_can_record_t recs[40];
     for (size_t i = 0; i < 40; i++) recs[i] = can_rec(REC_CAN_STD);
-    const uint8_t can_expected[] = {0xFF,0,0,3,8,0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88};
+    const uint8_t can_expected[] = {
+        0xFF,0,0,3,29,
+        0x40,4,0x23,1,0,0, 0x41,1,8,
+        0x42,8,0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,
+        0x43,2,0x18,0, 0x44,4,0x45,0x23,1,0,
+    };
     size_t len = sb_can_encode_frame(out, sizeof(out), 7, recs, 1, 0, false, &packed);
-    check_bytes("CAN captured data only", out, len, can_expected, sizeof(can_expected));
+    check_bytes("CAN ID/DLC/data/status/timestamp", out, len, can_expected, sizeof(can_expected));
     CHECK(packed == 1);
     len = sb_can_encode_frame(out, sizeof(out), 7, recs, 40, 0, false, &packed);
-    CHECK(len == 237 && packed == 29 && out[4] == 232);
-    for (size_t i = 0; i < packed; i++) CHECK(memcmp(out + 5 + 8*i, recs[i].data, 8) == 0);
-    len = sb_can_encode_frame(out, 20, 0, recs, 40, 1, true, &packed);
-    CHECK(len == 13 && packed == 1 && out[1] == 0x10 && out[2] == 0x40 && out[4] == 8);
-    CHECK(sb_can_encode_frame(out, 12, 0, recs, 1, 0, false, &packed) == 0 && packed == 0);
+    CHECK(len == 237 && packed == 8 && out[4] == 232);
+    for (size_t i = 0; i < packed; i++) CHECK(memcmp(out + 5 + 29*i, can_expected + 5, 29) == 0);
+    len = sb_can_encode_frame(out, SB_CAN_FRAME_MIN_LEN, 0, recs, 40, 1, true, &packed);
+    CHECK(len == 38 && packed == 1 && out[1] == 0x10 && out[2] == 0x40 && out[4] == 33);
+    CHECK(sb_can_encode_frame(out, 20, 0, recs, 1, 0, false, &packed) == 0 && packed == 0);
     recs[0] = can_rec(REC_CAN_EXT_DLC0);
-    len = sb_can_encode_frame(out, 5, 0, recs, 1, 0, false, &packed);
-    const uint8_t empty_dropped[] = {0xFF,0x10,0x40,3,0};
-    check_bytes("CAN empty dropped record", out, len, empty_dropped, sizeof(empty_dropped));
+    len = sb_can_encode_frame(out, sizeof(out), 0, recs, 1, 0, false, &packed);
+    const uint8_t empty_dropped[] = {
+        0xFF,0x10,0x40,3,19,0x40,4,0xF0,0xDE,0xBC,0x1A,0x41,1,0,
+        0x43,2,0x98,1,0x44,4,0xEF,0xBE,0xAD,0xDE,
+    };
+    check_bytes("CAN DLC zero still has ID and DLC", out, len, empty_dropped, sizeof(empty_dropped));
     CHECK(packed == 1);
     recs[0] = can_rec(REC_CAN_STD);
     recs[0].flags |= SB_CAN_REC_FLAG_RTR;
-    len = sb_can_encode_frame(out, 5, 0, recs, 1, 0, false, &packed);
-    CHECK(len == 5 && packed == 1 && out[4] == 0 && out[1] == 0 && out[2] == 0);
-    recs[0].flags = 0x1B;
-    recs[0].dlc = 15;
     len = sb_can_encode_frame(out, sizeof(out), 0, recs, 1, 0, false, &packed);
-    CHECK(len == 13 && out[1] == 0x40 && out[4] == 8 && packed == 1);
-    CHECK(memcmp(out + 5, recs[0].data, 8) == 0);
-    len = sb_can_encode_frame(out, 5, 0, NULL, 0, 99, false, &packed);
-    check_bytes("CAN error-only", out, len, empty_dropped, sizeof(empty_dropped));
-    CHECK(packed == 0);
+    CHECK(len == 24 && packed == 1 && out[4] == 19 && out[13] == 8 && out[14] == 0x43);
+    recs[0].flags = 0x1B; recs[0].dlc = 15;
+    len = sb_can_encode_frame(out, sizeof(out), 0, recs, 1, 0, false, &packed);
+    CHECK(len == 34 && out[1] == 0x40 && out[4] == 29 && out[13] == 8 && packed == 1);
+    CHECK(memcmp(out + 16, recs[0].data, 8) == 0);
+    len = sb_can_encode_frame(out, sizeof(out), 0, NULL, 0, 99, false, &packed);
+    CHECK(len == 9 && packed == 0 && out[1] == 0x10 && out[2] == 0x40);
     CHECK(sb_can_encode_frame(out, 244, 0, NULL, 0, 0, false, &packed) == 0);
     CHECK(sb_can_encode_frame(out, 244, 0, NULL, 1, 0, false, &packed) == 0);
     CHECK(sb_can_encode_frame(out, 244, 0, recs, 1, 0, false, NULL) == 0);
@@ -151,35 +157,30 @@ static void test_value_encoders(void)
     static sb_uart_record_t uart[300];
     const uint32_t baud[SB_UART_CHANNELS] = {115200,9600,19200,115200};
     for (size_t i = 0; i < 300; i++) {
-        uart[i] = (sb_uart_record_t){.chan=(uint8_t)(i%4), .data=(uint8_t)i, .timestamp=(uint32_t)(i*10000)};
+        uart[i] = (sb_uart_record_t){.chan=0, .data=(uint8_t)i, .timestamp=(uint32_t)(i*87)};
     }
-    uart[0].data = 'A'; uart[1].data = 'T'; uart[2].data = 0;
-    uart[1].framing_err = true; uart[2].brk = true; uart[2].dropped = true;
-    len = sb_uart_encode_frame(out, sizeof(out), 0, baud, uart, 3, 5, &packed);
-    const uint8_t uart_expected[] = {0xFF,0x50,0x40,4,3,'A','T',0};
-    check_bytes("UART values across channels and gaps", out, len, uart_expected, sizeof(uart_expected));
-    CHECK(packed == 3);
     len = sb_uart_encode_frame(out, sizeof(out), 0, baud, uart, 300, 0, &packed);
-    CHECK(len == 244 && packed == 239 && out[4] == 239);
-    for (size_t i = 0; i < packed; i++) CHECK(out[5+i] == uart[i].data);
+    CHECK(len == 244 && packed == 222 && out[4] == 239);
+    CHECK(out[5] == 0x52 && out[7] == 0 && out[20] == 0x51 && out[21] == 222);
+    for (size_t i = 0; i < packed; i++) CHECK(out[22+i] == uart[i].data);
     const size_t first_packed = packed;
     len = sb_uart_encode_frame(out, sizeof(out), 1, baud, uart+first_packed, 300-first_packed, 0, &packed);
-    CHECK(len == 66 && packed == 61 && out[5] == 239 && out[1] == 0 && out[2] == 0);
-    CHECK(sb_uart_encode_frame(out, 5, 0, baud, uart, 1, 0, &packed) == 0);
-    len = sb_uart_encode_frame(out, 5, 0, baud, NULL, 0, 5, &packed);
-    CHECK(len == 5 && packed == 0 && out[4] == 0 && out[1] == 0x10 && out[2] == 0x40);
+    CHECK(len == 100 && packed == 78 && out[22] == 222 && out[1] == 0 && out[2] == 0);
+    uart[0].chan = 3; uart[0].data = 'A'; uart[0].timestamp = 0; uart[0].framing_err = true; uart[0].dropped = true;
+    len = sb_uart_encode_frame(out, sizeof(out), 0, baud, uart, 1, 0, &packed);
+    const uint8_t uart_expected[] = {
+        0xFF,0x50,0x40,4,21, 0x52,1,3, 0x50,4,0,0xC2,1,0,
+        0x54,4,0,0,0,0, 0x51,1,'A', 0x53,1,5,
+    };
+    check_bytes("UART channel, baud, timestamp, data and errors", out, len, uart_expected, sizeof(uart_expected));
+    CHECK(sb_uart_encode_frame(out, SB_UART_FRAME_MIN_LEN - 1u, 0, baud, uart, 1, 0, &packed) == 0);
 
     sb_ctr_record_t ctr[2];
-    CHECK(sb_ctr_rec_decode(REC_CTR, &ctr[0]));
-    CHECK(sb_ctr_rec_decode(REC_CTR_SAT, &ctr[1]));
+    CHECK(sb_ctr_rec_decode(REC_CTR, &ctr[0])); CHECK(sb_ctr_rec_decode(REC_CTR_SAT, &ctr[1]));
     len = sb_ctr_encode_frame(out, sizeof(out), 0, ctr, 2, true, &packed);
     const uint8_t dio_expected[] = {0xFF,0x10,0x40,2,2,2,0};
-    check_bytes("DIO sampled levels only", out, len, dio_expected, sizeof(dio_expected));
+    check_bytes("DIO sampled levels", out, len, dio_expected, sizeof(dio_expected));
     CHECK(packed == 2);
-    len = sb_ctr_encode_frame(out, 6, 0, ctr, 2, false, &packed);
-    CHECK(len == 6 && packed == 1 && out[5] == 2);
-    len = sb_ctr_encode_frame(out, 6, 0, ctr+1, 1, false, &packed);
-    CHECK(len == 6 && packed == 1 && out[1] == 0 && out[2] == 0 && out[5] == 0);
     CHECK(sb_ctr_encode_frame(out, 5, 0, ctr, 1, false, &packed) == 0);
 }
 
@@ -549,6 +550,6 @@ int main(int argc, char **argv)
         printf("%d FAILURE(S)\n", fails);
         return 1;
     }
-    puts("PASS: record decoding/demux/resync, raw CAN/UART/DIO values, errors, bounds, packing, retired measurement helper");
+    puts("PASS: record decoding/demux/resync, CAN/UART metadata and DIO values, errors, bounds, packing, retired measurement helper");
     return 0;
 }

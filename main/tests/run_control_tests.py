@@ -30,12 +30,18 @@ def main():
                 compiler = [str(zig), "cc"]
     if compiler is None:
         raise SystemExit("No host C compiler found; set CC or see this script's portable compiler instructions.")
-    output = ROOT / "build" / ("test_ble_control.exe" if os.name == "nt" else "test_ble_control")
-    output.parent.mkdir(exist_ok=True)
-    subprocess.run(compiler + ["-std=c11", "-Wall", "-Wextra", "-Werror", "-g",
-                   "-I", str(HERE / "stubs"), "-I", str(ROOT / "main"),
-                   str(HERE / "test_ble_control.c"), "-o", str(output)], check=True)
-    subprocess.run([str(output)], check=True)
+    cases = [
+        ("test_ble_control", [HERE / "test_ble_control.c"]),
+        ("test_control_proto", [ROOT / "main/ble_control_tests/test_ble_control.c",
+                                ROOT / "main/signalbench_ble_control_proto.c"]),
+    ]
+    for name, sources in cases:
+        output = ROOT / "build" / (name + (".exe" if os.name == "nt" else ""))
+        output.parent.mkdir(exist_ok=True)
+        subprocess.run(compiler + ["-std=c11", "-Wall", "-Wextra", "-Werror", "-g",
+                       "-I", str(HERE / "stubs"), "-I", str(ROOT / "main"),
+                       *map(str, sources), "-o", str(output)], check=True)
+        subprocess.run([str(output)], check=True)
 
 
 if __name__ == "__main__":

@@ -57,10 +57,26 @@ def main(argv=None):
         index = int(r["packet_index"]) if seq is None and r.get("packet_index") else None
         return grp(epoch(r["host_time"]), tr, seq, flags, status, index)
 
+    lines = []
+    path = os.path.join(a.run_dir, "values.csv")
+    if os.path.exists(path):
+        with open(path, newline="", encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                if not in_ranges(float(r["elapsed_s"]), ranges):
+                    continue
+                raw = sb.build_value_frame(int(r["protocol"]), bytes.fromhex(r["hex"]),
+                                           int(r["battery_pct"]) if r["battery_pct"] else 255,
+                                           int(r["fpga_errors"]), int(r["mcu_errors"]))
+                lines.append({"t": round(epoch(r["host_time"]), 6), "ev": "rx", "hex": raw.hex(),
+                              "packet_format": "status", "packet_index": int(r["packet_index"])})
+    modern_indexes = {r["packet_index"] for r in lines}
+
     path = os.path.join(a.run_dir, "can.csv")
     if os.path.exists(path):
         with open(path, newline="", encoding="utf-8") as f:
             for r in csv.DictReader(f):
+                if r.get("sb_seq") == "" and int(r.get("packet_index") or 0) in modern_indexes:
+                    continue
                 if not in_ranges(float(r["elapsed_s"]), ranges):
                     continue
                 g = grp_row(r, sb.TR_CAN, int(r["sb_flags"], 16))
@@ -76,6 +92,8 @@ def main(argv=None):
     if os.path.exists(path):
         with open(path, newline="", encoding="utf-8") as f:
             for r in csv.DictReader(f):
+                if r.get("sb_seq") == "" and int(r.get("packet_index") or 0) in modern_indexes:
+                    continue
                 if not in_ranges(float(r["elapsed_s"]), ranges) or int(r["chan"]) > 3:
                     continue
                 g = grp_row(r, sb.TR_UART)
@@ -87,6 +105,8 @@ def main(argv=None):
     if os.path.exists(path):
         with open(path, newline="", encoding="utf-8") as f:
             for r in csv.DictReader(f):
+                if r.get("sb_seq") == "" and int(r.get("packet_index") or 0) in modern_indexes:
+                    continue
                 if not in_ranges(float(r["elapsed_s"]), ranges):
                     continue
 
@@ -97,18 +117,6 @@ def main(argv=None):
                                        v("gauge_flags", 0xFFFF), int(r["state"]))
                 grp_row(r, sb.TR_SYSTEM)["body"].append(
                     sb.tlv(sb.T_BATTERY, val))
-    lines = []
-    path = os.path.join(a.run_dir, "values.csv")
-    if os.path.exists(path):
-        with open(path, newline="", encoding="utf-8") as f:
-            for r in csv.DictReader(f):
-                if not in_ranges(float(r["elapsed_s"]), ranges):
-                    continue
-                raw = sb.build_value_frame(int(r["protocol"]), bytes.fromhex(r["hex"]),
-                                           int(r["battery_pct"]) if r["battery_pct"] else 255,
-                                           int(r["fpga_errors"]), int(r["mcu_errors"]))
-                lines.append({"t": round(epoch(r["host_time"]), 6), "ev": "rx", "hex": raw.hex(),
-                              "packet_format": "status", "packet_index": int(r["packet_index"])})
     for (t, tr, seq, _), g in sorted(groups.items(), key=lambda kv: (kv[0][0], kv[0][3] or 0)):
         body = sb.tlv(sb.T_TRANSPORT, bytes([tr]))
         if g["overflow"]:

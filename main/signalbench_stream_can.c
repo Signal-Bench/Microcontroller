@@ -1,4 +1,5 @@
 #include "signalbench_stream_can.h"
+#include <string.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -6,6 +7,7 @@
 #include "sdkconfig.h"
 
 #include "signalbench_stream_frame.h"
+#include "fpga_spi_live/signalbench_link_records.h"
 
 #ifndef CONFIG_LOG_MAXIMUM_LEVEL
 #define CONFIG_LOG_MAXIMUM_LEVEL ESP_LOG_INFO
@@ -64,8 +66,11 @@ static void can_stream_task(void *arg)
         }
 
         sb_frame_init(&frame, SB_BUS_CAN);
-        (void)sb_frame_append_values(&frame, data, sizeof(data), &s_output, &s_frames_sent, TAG);
-        (void)sb_frame_send(&frame, &s_output, &s_frames_sent, TAG);
+        sb_can_record_t record = {.id = 0x500u + (s_frame_counter & 0x7Fu), .dlc = 8, .flags = 0x18};
+        memcpy(record.data, data, sizeof(data));
+        size_t packed;
+        const size_t len = sb_can_encode_frame(frame.buf, sizeof(frame.buf), 0, &record, 1, 0, false, &packed);
+        if (len && sb_frame_output_ready(&s_output) && s_output.tx(frame.buf, len)) s_frames_sent++;
 
         s_frame_counter++;
 #if CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS

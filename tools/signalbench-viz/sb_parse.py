@@ -214,7 +214,7 @@ class Frame:
     overflow: int = 0
     unknown_tlvs: List[Tuple[int, bytes]] = field(default_factory=list)
     raw: bytes = b""
-    payload: bytes = b""             # current format: captured bytes only
+    payload: bytes = b""             # current body, including CAN/UART record TLVs
     battery_pct: Optional[int] = None
     fpga_errors: int = 0
     mcu_errors: int = 0
@@ -431,6 +431,23 @@ def parse_frame(data: bytes, *, packet_format: str = "auto") -> Frame:
             raise ParseError("unselected protocol requires MCU FF")
         if frame.mcu_errors != MCU_ERROR_NO_PROTOCOL and frame.mcu_errors & 0x40:
             frame.flags |= HDR_DROPPED
+        if frame.transport in (TR_CAN, TR_UART):
+            fields = iter_tlvs(frame.payload)
+            if any(t == T_TRANSPORT for t, _ in fields):
+                raise ParseError("Transport TLV is forbidden in the current payload")
+            for t, value in fields:
+                if t == T_OVERFLOW:
+                    if len(value) != 2:
+                        raise ParseError("Overflow TLV length must be 2")
+                    frame.overflow += int.from_bytes(value, "little")
+                elif t not in KNOWN_FOR[frame.transport]:
+                    frame.unknown_tlvs.append((t, value))
+            if frame.overflow:
+                frame.flags |= HDR_OVERFLOW | HDR_DROPPED
+            if frame.transport == TR_CAN:
+                _parse_can(fields, frame)
+            else:
+                _parse_uart(fields, frame)
         return frame
     else:
         header_len, tlv_len, flags, seq, transport = _header(data)
@@ -518,7 +535,7 @@ def tlv(t: int, value: bytes) -> bytes:
 
 def build_value_frame(protocol: int, values: bytes = b"", battery_pct: int = 0xFF,
                       fpga_errors: int = 0, mcu_errors: int = 0) -> bytes:
-    """Build the current packet: five-byte header followed by opaque captured bytes."""
+    """Build the current packet: five-byte header followed by the protocol payload (CAN/UART include record TLVs)."""
     values = bytes(values)
     if len(values) > MAX_FRAME_LEN - STATUS_HEADER_LEN:
         raise ValueError("status packet exceeds 244 bytes")
@@ -541,7 +558,10 @@ def build_status_frame(tlvs: bytes, battery_pct: int = 0xFF, fpga_errors: int = 
         raise ValueError("status frame requires one protocol value")
     protocol = transports[0][0]
     data_type = {0: 0x12, 1: 0x22, 2: 0x31, TR_CAN: T_CAN_DATA, TR_UART: T_UART_DATA}.get(protocol)
-    body = b"".join(v for t, v in fields if t == data_type)
+    if protocol in (TR_CAN, TR_UART):
+        body = b"".join(tlv(t, v) for t, v in fields if t != T_TRANSPORT)
+    else:
+        body = b"".join(v for t, v in fields if t == data_type)
     return build_value_frame(protocol, body, battery_pct, fpga_errors, mcu_errors)
 
 

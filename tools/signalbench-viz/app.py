@@ -493,11 +493,8 @@ class Pipeline:
             text = "".join(chr(b) if 0x20 <= b < 0x7F else "." for b in fr.payload)
             self._row(self.values_w, [self.iso(t), self.el(t), fr.transport, len(fr.payload),
                                       fr.payload.hex(" ").upper(), text])
-            if fr.transport == sb.TR_CAN:
-                self.can_frames_sb += 1
-            elif fr.transport == sb.TR_UART:
-                self.uart_frames_sb += 1
-            return
+            if fr.transport not in (sb.TR_CAN, sb.TR_UART):
+                return
         if fr.transport == sb.TR_CAN:
             self.can_frames_sb += 1
             # link-dropped is stamped on every group of the frame (firmware sb_can_encode_frame),
@@ -508,7 +505,7 @@ class Pipeline:
         elif fr.transport == sb.TR_UART:
             self.uart_frames_sb += 1
             for r in fr.uart:
-                if r.baud is not None and r.baud != self.baud[r.chan]:
+                if r.chan in self.uart and r.baud is not None and r.baud != self.baud[r.chan]:
                     self.event(t, "uart_baud", f"ch{r.chan} {r.label}: {r.baud}")
                     self.baud[r.chan] = r.baud
                 self.on_uart(t, fr, r)

@@ -3,7 +3,7 @@
 #include <stdbool.h>
 
 typedef enum {
-    // Wire values shared by data TLVs, BLE commands, and MOSI selectors.
+    // Wire values shared by header byte 3, SET_MODE arguments and MOSI selectors.
     SB_BUS_I2C = 0x00,
     SB_BUS_SPI = 0x01,
     SB_BUS_DIO = 0x02,

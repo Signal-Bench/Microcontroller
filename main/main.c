@@ -130,8 +130,6 @@ static atomic_uint_fast32_t ble_notify_err;
 static const uint16_t primary_service_uuid = ESP_GATT_UUID_PRI_SERVICE;
 static const uint16_t character_declaration_uuid = ESP_GATT_UUID_CHAR_DECLARE;
 static const uint16_t character_client_config_uuid = ESP_GATT_UUID_CHAR_CLIENT_CONFIG;
-static const uint8_t char_prop_read_notify_write = ESP_GATT_CHAR_PROP_BIT_READ | ESP_GATT_CHAR_PROP_BIT_NOTIFY |
-    ESP_GATT_CHAR_PROP_BIT_WRITE | ESP_GATT_CHAR_PROP_BIT_WRITE_NR;
 static const uint8_t char_prop_write = ESP_GATT_CHAR_PROP_BIT_WRITE | ESP_GATT_CHAR_PROP_BIT_WRITE_NR;
 static const uint8_t char_prop_read_notify = ESP_GATT_CHAR_PROP_BIT_READ | ESP_GATT_CHAR_PROP_BIT_NOTIFY;
 static const uint8_t cccd_default[2] = {0x00, 0x00};
@@ -146,12 +144,12 @@ static const esp_gatts_attr_db_t gatt_db[IDX_NB] = {
     [IDX_CHAR_DECL] = {
         {ESP_GATT_AUTO_RSP},
         {ESP_UUID_LEN_16, (uint8_t *)&character_declaration_uuid, ESP_GATT_PERM_READ,
-         sizeof(uint8_t), sizeof(uint8_t), (uint8_t *)&char_prop_read_notify_write}
+         sizeof(uint8_t), sizeof(uint8_t), (uint8_t *)&char_prop_read_notify}
     },
 
     [IDX_CHAR_VAL] = {
-        {ESP_GATT_RSP_BY_APP},
-        {ESP_UUID_LEN_128, (uint8_t *)BENCHTOP_CHAR_UUID, ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE,
+        {ESP_GATT_AUTO_RSP},
+        {ESP_UUID_LEN_128, (uint8_t *)BENCHTOP_CHAR_UUID, ESP_GATT_PERM_READ,
          DATA_CHUNK_SIZE, 0, NULL}
     },
 
@@ -167,7 +165,7 @@ static const esp_gatts_attr_db_t gatt_db[IDX_NB] = {
     },
     [IDX_COMMAND_VAL] = {
         {ESP_GATT_RSP_BY_APP},
-        {ESP_UUID_LEN_128, (uint8_t *)BENCHTOP_COMMAND_UUID, ESP_GATT_PERM_WRITE, 1, 0, NULL}
+        {ESP_UUID_LEN_128, (uint8_t *)BENCHTOP_COMMAND_UUID, ESP_GATT_PERM_WRITE, SB_CTL_MAX_WRITE_LEN, 0, NULL}
     },
     [IDX_RESULT_DECL] = {
         {ESP_GATT_AUTO_RSP},
@@ -255,9 +253,13 @@ bool sb_ble_send_data_stream(const uint8_t *data, size_t len)
     if (data == NULL || len < SB_WIRE_HEADER_LEN || len > DATA_CHUNK_SIZE) {
         return false;
     }
-    if (!sb_ble_link_ready() || notify_congested) {
+    if (!sb_ble_link_ready()) {
         return false;
     }
+    // A filtered packet is consumed, not retried forever. Check the source's
+    // protocol before it is masked as FF for the initial no-protocol state.
+    if (!sb_ble_control_forward_allowed(data, len)) return true;
+    if (notify_congested) return false;
     // The empty unselected heartbeat fits the default ATT MTU. Captured values
     // stream before selection too, subject to the normal payload/MTU limits.
     const bool empty_default = data[SB_WIRE_PROTOCOL_OFFSET] == SB_BUS_NONE &&
@@ -287,7 +289,7 @@ bool sb_ble_send_data_stream(const uint8_t *data, size_t len)
     // values remain intact; keep the caller's frame unchanged for retries.
     memcpy(packet, data, len);
     const sb_wire_status_t status = sb_current_wire_status();
-    if (!sb_wire_prepare_notification(packet, len, sb_ble_control_get_protocol(), &status)) {
+    if (!sb_wire_prepare_notification(packet, len, sb_ble_control_has_protocol(), &status)) {
         return false;
     }
 
@@ -315,6 +317,107 @@ static void sb_ble_send_no_protocol(void)
         (void)sb_ble_send_data_stream(packet, sizeof(packet));
     }
 }
+
+// PR #3 command dispatcher hooks. All run on the control worker, not the BT task.
+static sb_ctl_status_t control_select_source(void *ctx, uint8_t transport)
+{
+    (void)ctx;
+#if CONFIG_SIGNALBENCH_SPI_LIVE_FPGA
+    const esp_err_t err = sb_stream_manager_set_fpga_protocol((sb_bus_type_t)transport);
+#else
+    const esp_err_t err = sb_stream_manager_select((sb_bus_type_t)transport);
+#endif
+    if (err == ESP_OK) return SB_CTL_ST_OK;
+    if (err == ESP_ERR_NOT_SUPPORTED) return SB_CTL_ST_NOT_SUPPORTED;
+    if (err == ESP_ERR_INVALID_ARG) return SB_CTL_ST_BAD_ARGUMENT;
+    return SB_CTL_ST_FAILED;
+}
+
+static bool control_get_enabled(void *ctx)
+{
+    (void)ctx;
+    return sb_stream_manager_get_enable();
+}
+
+static void control_set_enabled(void *ctx, bool enabled)
+{
+    (void)ctx;
+    sb_stream_manager_set_enable(enabled);
+}
+
+static sb_ctl_status_t control_set_baud(void *ctx, uint8_t channel, uint32_t baud)
+{
+    (void)ctx; (void)channel; (void)baud;
+    return SB_CTL_ST_NOT_SUPPORTED; // FPGA divisors are fixed at build time.
+}
+
+static uint32_t control_get_baud(void *ctx, uint8_t channel)
+{
+    (void)ctx;
+#if CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS
+    static const uint32_t bauds[SB_CTL_UART_CHANNELS] = {
+        CONFIG_SIGNALBENCH_FPGA_UART0_BAUD, CONFIG_SIGNALBENCH_FPGA_UART1_BAUD,
+        CONFIG_SIGNALBENCH_FPGA_UART2_BAUD, CONFIG_SIGNALBENCH_FPGA_UART3_BAUD,
+    };
+    return channel < SB_CTL_UART_CHANNELS ? bauds[channel] : 0u;
+#else
+    (void)channel;
+    return 0u;
+#endif
+}
+
+static sb_ctl_status_t control_get_status(void *ctx, sb_ctl_board_status_t *out)
+{
+    (void)ctx;
+    const sb_wire_status_t wire = sb_current_wire_status();
+    out->battery_pct = wire.battery_pct;
+    out->fpga_errors = wire.fpga_errors;
+    out->mcu_errors = sb_ble_control_has_protocol() ? wire.mcu_errors : SB_MCU_ERROR_NO_PROTOCOL;
+    out->vbat_mv = SB_CTL_VBAT_UNKNOWN;
+    out->current_ma = SB_CTL_CURRENT_UNKNOWN;
+    sbb_snapshot_t board;
+    if (sbb_get_snapshot(&board) == ESP_OK) {
+        if (board.gauge_valid) {
+            out->vbat_mv = board.voltage_mv;
+            out->current_ma = board.current_ma;
+        }
+        out->power_state = board.mode == SBB_MODE_CHGDISP;
+        out->usb_present = board.usb_present;
+        out->charging = board.charging;
+        out->charge_full = board.charge_full;
+    }
+    return SB_CTL_ST_OK;
+}
+
+static sb_ctl_status_t control_poweroff_check(void *ctx, sb_ctl_poweroff_outcome_t *outcome)
+{
+    (void)ctx;
+    if (sbb_power_off_pending()) return SB_CTL_ST_BUSY;
+    sbb_snapshot_t board;
+    if (sbb_get_snapshot(&board) != ESP_OK) return SB_CTL_ST_FAILED;
+    *outcome = sb_ctl_poweroff_outcome(board.mode == SBB_MODE_CHGDISP,
+                                       board.exp_valid && board.usb_present);
+    return SB_CTL_ST_OK;
+}
+
+static void control_poweroff(uint8_t predicted)
+{
+    (void)predicted;
+    sbb_poweroff_outcome_t actual;
+    const esp_err_t err = sbb_request_power_off(&actual);
+    if (err != ESP_OK) ESP_LOGW(CONN_TAG, "power-off request refused: %s", esp_err_to_name(err));
+}
+
+static const sb_ctl_platform_t control_platform = {
+    .records_build = CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS,
+    .select_source = control_select_source,
+    .get_stream_enabled = control_get_enabled,
+    .set_stream_enabled = control_set_enabled,
+    .set_uart_baud = control_set_baud,
+    .get_uart_baud = control_get_baud,
+    .get_board_status = control_get_status,
+    .power_off_check = control_poweroff_check,
+};
 
 // Quiesce data streaming when the board is about to power off.
 static void sb_ble_prepare_shutdown(void)
@@ -428,7 +531,7 @@ static void app_main_original_backup(void)
     };
     sb_stream_manager_init(&output);
     (void)sb_stream_manager_select(SB_BUS_SPI);
-    ESP_ERROR_CHECK(sb_ble_control_init(sb_stream_manager_set_fpga_protocol, sb_ble_send_no_protocol));
+    ESP_ERROR_CHECK(sb_ble_control_init(&control_platform, sb_ble_send_no_protocol, control_poweroff));
 
     // Battery/link statistics travel in each data packet's status prefix.
     const sbb_report_sink_t power_hooks = {
@@ -532,7 +635,7 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
             break;
         }
         memcpy(gatt_handle_table, param->add_attr_tab.handles, sizeof(gatt_handle_table));
-        sb_ble_control_set_handles(gatt_handle_table[IDX_COMMAND_VAL], gatt_handle_table[IDX_CHAR_VAL],
+        sb_ble_control_set_handles(gatt_handle_table[IDX_COMMAND_VAL],
                                    gatt_handle_table[IDX_RESULT_VAL], gatt_handle_table[IDX_RESULT_CFG]);
         esp_ble_gatts_start_service(gatt_handle_table[IDX_SVC]);
         break;

@@ -1,149 +1,126 @@
-# BLE commands and FPGA protocol selection
+# SignalBench BLE control protocol v1
 
-The app can send commands while receiving capture notifications over the same
-BLE connection. The ESP32 queues commands on a worker task and sends the selected
-protocol to the FPGA on MOSI. Capture reads and command transfers share a mutex;
-each complete SPI transaction owns CS until it finishes.
+This branch uses the command/reply protocol from
+[PR #3](https://github.com/Signal-Bench/Microcontroller/pull/3). There is one
+command characteristic and one parser/dispatcher. A single-byte selector is a
+compatibility form of SET_MODE on that same characteristic, with the same reply
+format. The previous two-byte selector result format is retired.
 
-## BLE characteristics
+## Characteristics
 
-Service: `00000010-5f88-1eb5-3d4a-427c9f2bd15a` (device name `BenchTop`).
+Device `BenchTop`, service `00000010-5f88-1eb5-3d4a-427c9f2bd15a`:
 
-| Characteristic UUID | Properties | Meaning |
+| UUID | Properties | Use |
 | --- | --- | --- |
-| `00000011-5f88-1eb5-3d4a-427c9f2bd15a` | Read, Notify, Write, Write Without Response | Existing capture notifications; also accepts selector writes for apps using the original UUID |
-| `00000012-5f88-1eb5-3d4a-427c9f2bd15a` | Write, Write Without Response | Dedicated command input; preferred for new app code |
-| `00000013-5f88-1eb5-3d4a-427c9f2bd15a` | Read, Notify | Command result; separate CCCD from capture notifications |
+| `00000011-5f88-1eb5-3d4a-427c9f2bd15a` | Read, Notify | Capture data only; no command writes |
+| `00000012-5f88-1eb5-3d4a-427c9f2bd15a` | Write, Write Without Response | The only command input |
+| `00000013-5f88-1eb5-3d4a-427c9f2bd15a` | Read, Notify | Latest command reply, with its own CCCD |
 
-Discover the updated service/characteristics after installing this firmware.
-If an OS caches the previous GATT table, refresh its service cache/re-pair the
-device as needed. Use UUIDs rather than hardcoded attribute handles.
+Discover the updated GATT service after flashing. Refresh cached services if
+necessary; use UUIDs instead of attribute handles.
 
-On boot and each new BLE connection, protocol defaults to `FF` and MCU error
-`FF` ("no data type protocol received"). Captured bytes are sent with the real
-length and values even while unselected:
-`[battery] [FPGA errors] FF FF [length] [captured bytes...]`.
-Normal notification subscription, MTU and flow-control requirements still apply.
-An additional `[battery] [FPGA errors] FF FF 00` heartbeat repeats once per second
-until a valid command's MOSI transfer succeeds. MCU `FF` does not imply empty
-values. `FF` is not a valid app selector or MOSI command.
-
-## App writes
-
-Each command is exactly **one raw binary byte**, the same value as the
-protocol field in outgoing data (packet byte 3). Byte 4 counts captured value bytes, which begin at byte 5 with no inner
-TLV tags or metadata. The old `01 01 <transport>` TLV is no longer sent.
-Definitions are in [`signalbench_stream_types.h`](../main/signalbench_stream_types.h).
-
-| Byte | Requested protocol |
-| --- | --- |
-| `00` | I2C |
-| `01` | SPI |
-| `02` | DIO |
-| `03` | CAN |
-| `04` | UART |
-
-For CAN, write the single byte `03`. ASCII `"3"` (`33`), ASCII `"03"` (`30 33`),
-the old Transport TLV `01 01 03`, and the CAN payload TLV IDs `40`/`41`/`42` are not commands.
-
-Subscribe to capture notifications on `...0011...` and results on `...0013...`.
-Keep those subscriptions active while writing commands to `...0012...` (or the
-original `...0011...`). Prefer **Write With Response**, and send the next command
-after receiving the previous result. No stop-stream or reconnect is needed.
-
-The BLE callback validates length, offset, and selector, then copies the byte
-into an eight-entry FIFO with no blocking wait. A successful ATT write response
-means the command was **queued**, not executed. Invalid lengths, out-of-range
-selectors, nonzero offsets, and prepared writes are rejected. A full queue returns
-ATT `0x80` (no resources). Writes without response have the same validation but
-cannot return an ATT error; rejected writes produce no completion notification.
-
-## Command results
-
-The result is exactly two bytes:
+## Commands and replies
 
 ```text
-[requested protocol] [status]
+Command: [opcode] [request_id] [arguments...]
+Reply:   [opcode | 80] [request_id] [status] [reply data on success...]
 ```
+
+Request IDs are 1-255, chosen by the app. Writes have at most 20 bytes and replies
+at most 14, so both fit the default ATT MTU. Prepared writes, nonzero offsets,
+zero-length writes and writes longer than 20 bytes are rejected at ATT. Ordinary
+writes are copied into an eight-entry queue without blocking the BLE callback.
+A successful ATT write response means queued, not executed. Queue exhaustion
+returns ATT `80` (no resources); Write Without Response cannot return ATT errors.
+
+The worker validates command lengths/arguments and replies with protocol errors.
+Unknown single-byte writes are ignored. Protocol commands execute in FIFO order;
+wait for the matching reply before sending the next request or reusing its ID.
 
 | Status | Meaning |
 | --- | --- |
-| `00` | The one-byte MOSI transaction finished successfully |
-| `01` | FPGA control is unsupported by this firmware configuration |
-| `02` | Request failed, such as SPI not initialized, mutex timeout, or driver error |
+| `00` | OK |
+| `01` | UNKNOWN_COMMAND |
+| `02` | BAD_LENGTH |
+| `03` | BAD_ARGUMENT |
+| `04` | NOT_SUPPORTED |
+| `05` | BUSY |
+| `06` | FAILED |
 
-For example, `03 00` reports that the CAN selector was transmitted. It does
-**not** confirm that the FPGA received it or switched modes. SPI has no implicit
-command acknowledgement, and the present FPGA read-frame format has no selected-
-protocol acknowledgement. A confirmed switch requires an agreed FPGA response.
+| Opcode | Command | Arguments | Success reply data |
+| --- | --- | --- | --- |
+| `01` | GET_INFO | none | Version, payload mode, capabilities, selected mode, stream enabled, UART channel count, firmware build ID LE16 (8 bytes) |
+| `02` | SET_MODE | protocol byte | none |
+| `03` | STREAM_ENABLE | `00` pause, `01` resume | none |
+| `04` | SET_BAUD | channel, baud LE32 | none; currently NOT_SUPPORTED |
+| `05` | GET_BAUD | channel 0-3 | baud LE32; records builds only |
+| `06` | GET_STATUS | none | Battery percent, voltage LE16, signed current LE16, power state, USB, charging, full, FPGA errors, MCU errors (11 bytes) |
+| `07` | POWER_OFF | confirmation `A5` | Outcome: `00` off on battery, `01` looks off on USB, `02` already looks off |
 
-`FF FF` from a read means no command result exists in this BLE connection yet.
-The latest result remains readable if notifications are disabled or delivery
-fails. Only the latest result is retained; there is no history or request ID.
-Notifications retry with congestion/buffer checks for up to two seconds. Telemetry
-reserves one available BLE packet for a pending result, then resumes normal use
-of buffers. Result notifications use Notify, without an ATT indication confirmation.
+GET_INFO capability bits: `01` SET_MODE, `02` STREAM_ENABLE, `04` runtime SET_BAUD,
+`08` POWER_OFF, `10` GET_STATUS, `20` GET_BAUD. Runtime SET_BAUD remains unavailable;
+GET_BAUD reports the FPGA's configured build-time baud. Unavailable voltage is
+`FFFF`, current `7FFF`, battery percent `FF`. Power state is `00` running or `01`
+looks off. Firmware build ID is zero when not configured.
 
-One app owns the link. Disconnecting clears queued commands, subscriptions, and
-the selected protocol (back to `FF`);
-old-session commands are skipped before execution and old results are discarded.
-A command that already started may finish its SPI transfer after disconnect.
+POWER_OFF queues the same board-task behavior as a short button press. The reply
+is published before a 300 ms delay and the request; a stale BLE session cancels
+the deferred action. On USB the board looks off; on battery it can disconnect and
+cut its power. Sending the command requires the literal confirmation byte `A5`.
+Pause persists across reconnects until resume or reboot.
 
-## FPGA MOSI contract
+## Selection and filtering
 
-The ESP32 is master. MOSI is ESP32 -> FPGA; MISO is FPGA -> ESP32. Use the
-configured mode 0, MSB-first bus and existing pins/speed; see
-[`fpga_spi_live/README.md`](../main/fpga_spi_live/README.md).
+Protocol bytes: `00` I2C, `01` SPI, `02` DIO, `03` CAN, `04` UART.
+
+On boot and a new connection, no selection has been received. Capture packets
+keep protocol `FF` and MCU error `FF` ("no data type protocol received"), while
+retaining real length and payload bytes. A header-only default heartbeat also
+repeats once per second. Unknown-protocol data is opaque to the receiver.
+
+A successful SET_MODE installs a forwarding filter. Only packets whose actual
+source protocol matches are sent. Other packets/queued record kinds are consumed
+without transmission, retry stalls, or fabricated loss reports. A failed command
+retains the previous mode. Filtering happens before the no-protocol header mask
+and before notification buffer checks. It never relabels SPI samples as CAN.
+
+In sniffer-records builds, CAN/UART/DIO are supported, and SET_MODE `FF` explicitly
+selects ALL. ALL emits each packet's actual protocol; it is distinct internally
+from the initial no-protocol state. I2C/SPI are NOT_SUPPORTED for that gateware.
+All sniffers keep running; the ESP forwarding filter selects what reaches BLE.
+
+In live raw builds, SET_MODE sends the requested selector on MOSI, then filters
+BLE by the same selection. The current raw decoder produces SPI packets, so a
+CAN/UART selection can produce no data until the FPGA/input decoder actually
+supplies that protocol. It does not activate synthetic demo sources. MOSI success
+confirms transmission, not an FPGA mode acknowledgement. `FF` is BAD_ARGUMENT in
+raw builds. In non-live demo builds, SET_MODE selects the demo driver and applies
+the same BLE filter.
+
+The MOSI selector is a separate mode-0, MSB-first, CS-low transaction of exactly
+eight clocks with one byte `00`-`04`. Capture reads still begin with `5C` and keep
+their existing control block/ACK/CRC. Older FPGA images ignore MOSI: matching FPGA
+selector support is still required for a real hardware capture-source switch.
+
+## Compatibility and examples
+
+A one-byte write `00`-`04` on Command maps to SET_MODE, request ID zero. All replies
+use the protocol above, including compatibility requests:
 
 ```text
-CS:   high -> low                -> high
-SCK:         exactly 8 clocks
-MOSI:        selector 00..04
-MISO:        ignored for this transaction
+SET_MODE CAN, request 8:  write 02 08 03  -> reply 82 08 00
+Legacy CAN selector:     write 03        -> reply 82 00 00
+Pause, request 9:        write 03 09 00  -> reply 83 09 00
+GET_STATUS, request 10:  write 06 0A     -> reply 86 0A 00 <11 bytes>
+GET_BAUD ch2, req 11:    write 05 0B 02  -> reply 85 0B 00 <baud LE32>
 ```
 
-The FPGA should accept a selector only after a CS-framed transaction containing
-exactly one complete byte with value `00` through `04`. Apply it on CS rising or
-at the decoder's next safe capture boundary. Do not treat bytes in a longer
-transaction as selectors: normal capture reads begin with `5C`, contain a ten-byte
-ACK/control block with CRC, and have zero padding that must not select I2C.
+The reply is empty before the first command. The latest result remains readable
+when notifications are disabled or fail. Notifications retry with flow control
+for at most two seconds; the data sender reserves one available packet while a
+reply is pending. Disconnect cancels queued old-session commands, clears replies,
+and restores the no-protocol default. A command already executing may finish its
+hardware transaction after disconnect, but cannot publish into the new session.
 
-Selector transactions must not consume/free captured samples or interpret their
-dummy MISO output as an acknowledged read. Preserve normal ACK offsets and CRC
-behavior for `5C` capture transactions. The ESP32 does not alter its existing
-framed read format, parse the selector transfer's MISO byte, or flush capture
-buffers when sending a selector.
-
-The unselected value `FF` is a BLE telemetry sentinel only; the ESP32 does not
-transmit it to the FPGA as a protocol selector.
-
-**FPGA integration is required.** The FPGA images under `fpga-code-main/` in this
-workspace do not implement this selector decoder (the raw stream images ignore
-MOSI). This firmware adds the sender; the FPGA developer must add the matching
-decoder and protocol multiplexer to the image being programmed.
-
-Selecting a protocol does not activate the ESP32's synthetic demo generators or
-blindly relabel arbitrary samples as another protocol. The existing raw build
-still wraps received samples as SPI captured values. A records build decodes the existing
-CAN/UART/DIO record formats. Agree on any additional FPGA payload formats before
-changing the ESP32 data decoder. Disable the fake-counter check when switching
-from test-counter samples to real capture records/data.
-
-## Verification
-
-Run `python main/tests/run_control_tests.py` for the actual control code with
-deterministic host substitutes for FreeRTOS, BLE, and SPI. Tests cover all five
-selector bytes, command copying, deferred execution, queue overflow, invalid
-writes, results, retry/timeout, reconnect cancellation, and SPI mutex/driver
-failures. The runner documents a portable host compiler option for Windows.
-Build the ESP32-H2 firmware with `idf.py build` in the ESP-IDF environment.
-
-On hardware, keep capture notifications running, write raw `03`, and confirm:
-
-1. The logic analyzer shows a separate CS-low, eight-clock MOSI transaction `03`.
-2. Framed capture reads still start with `5C`, with normal ACK/CRC behavior.
-3. The app receives `03 00` on the result characteristic.
-4. The matching FPGA image changes its actual capture source at a safe boundary.
-
-Host tests/builds do not verify electrical timing, radio delivery, or the FPGA's
-mode switch. Building source does not flash either device.
+See [STATUS_TLV_PACKET_FORMAT.md](STATUS_TLV_PACKET_FORMAT.md) for data packets and
+[BLE_CONTROL_FIRMWARE.md](BLE_CONTROL_FIRMWARE.md) for implementation and tests.
