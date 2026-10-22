@@ -145,6 +145,10 @@ static portMUX_TYPE s_pub_lock = portMUX_INITIALIZER_UNLOCKED;
 static bool s_pub_valid;
 static uint8_t s_pub_fpga_errors;
 static uint8_t s_pub_mcu_errors;
+// MCU bit 04 baseline (SPI task only): discards counted before the stream last
+// became deliverable (connected, subscribed, usable MTU) are not reported.
+static uint32_t s_drop_base;
+static bool s_output_was_ready;
 
 static bool raw_console_dump_enabled(void)
 {
@@ -526,7 +530,15 @@ static void publish_error_indicators(void)
     if (ls->resyncs != 0u || ls->unexplained != 0u) fpga_errors |= SB_FPGA_ERROR_LINK_OTHER;
     if (s_stats.spi_errors != 0u) mcu_errors |= SB_MCU_ERROR_SPI;
     if (record_layer_errors() != 0u) mcu_errors |= SB_MCU_ERROR_RECORDS;
-    if (esp_side_record_drops() != 0u) mcu_errors |= SB_MCU_ERROR_DROPPED;
+    // Records are only discarded while the output is not ready, so everything
+    // discarded before a subscriber could receive data is excluded here. The
+    // cumulative count stays in the console REC line.
+    const bool output_ready = sb_frame_output_ready(&s_output);
+    if (output_ready && !s_output_was_ready) {
+        s_drop_base = esp_side_record_drops();
+    }
+    s_output_was_ready = output_ready;
+    if (esp_side_record_drops() != s_drop_base) mcu_errors |= SB_MCU_ERROR_DROPPED;
 
     taskENTER_CRITICAL(&s_pub_lock);
     s_pub_fpga_errors = fpga_errors;
@@ -823,6 +835,9 @@ typedef enum { REC_KIND_CAN, REC_KIND_UART, REC_KIND_CTR } rec_kind_t;
 // Each encoder reports packet loss using the error bytes in the header.
 static bool rec_send_queued(void)
 {
+    // Refresh the snapshot so the first packet after a new subscription does not
+    // carry error bits from before it (publish also runs at the top of each loop).
+    publish_error_indicators();
     while (rec_queued() > 0) {
         size_t packed = 0;
         size_t len;

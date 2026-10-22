@@ -132,7 +132,7 @@ FPGA/link errors, not a new FPGA register or a change to the SPI frame header.
 | --- | --- |
 | `01` | ESP SPI-driver error |
 | `02` | Record-parser resynchronization or record queue error |
-| `04` | Records discarded by the ESP |
+| `04` | Records discarded by the ESP since this subscriber's stream became deliverable |
 | `08` | BLE notification API failure |
 | `10` | Battery gauge invalid/unavailable |
 | `20` | Board-expander status unavailable or charger fault |
@@ -145,9 +145,14 @@ six-byte envelope is superseded by the five-byte layout above.
 MCU whole-byte error `FF`: **no data type protocol received**. Check this value
 before decoding individual MCU bits.
 
-FPGA link and MCU stream bits reflect nonzero cumulative counters in the current
-stream session, so they can remain set after recovery. Those counters reset when
-the stream restarts. BLE API failure history lasts until MCU reboot. Capture
+FPGA link and MCU stream bits reflect nonzero cumulative counters since MCU boot
+(the capture task is created once), so they can remain set after recovery.
+Exception: MCU `04` counts only records discarded after the stream last became
+deliverable (connected, data notifications enabled, MTU large enough for one
+record). The ESP discards records only while no subscriber can receive them, so
+the capture that runs from power-on until the app subscribes no longer sets `04`
+for the whole session; the cumulative count stays in the console `REC` line
+(`no_client`). BLE API failure history lasts until MCU reboot. Capture
 errors and MCU packet-loss flags describe the packet; gauge/board validity
 and charger fault describe the latest board snapshot. A shared send step adds
 that snapshot to every transport while preserving packet-specific error bits.

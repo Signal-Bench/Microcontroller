@@ -18,5 +18,6 @@ esp_err_t sb_fpga_spi_live_send_mode(sb_bus_type_t type);
 const sb_stream_driver_t *sb_fpga_spi_live_stream_driver(void);
 
 // Thread-safe FPGA/link and MCU stream error snapshot, published each SPI loop.
-// Cumulative within the stream session; false before the first snapshot.
+// Cumulative since boot, except MCU 04 (records discarded since the BLE stream
+// last became deliverable); false before the first snapshot.
 bool sb_fpga_spi_live_get_error_indicators(uint8_t *fpga_errors, uint8_t *mcu_errors);
