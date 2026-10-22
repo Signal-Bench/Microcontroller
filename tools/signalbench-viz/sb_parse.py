@@ -427,8 +427,8 @@ def parse_frame(data: bytes, *, packet_format: str = "auto") -> Frame:
         frame = Frame(flags=0, seq=None, transport=data[3], raw=data,
                       payload=data[STATUS_HEADER_LEN:], wire_format="status",
                       battery_pct=_none_if(data[0], 0xFF), fpga_errors=data[1], mcu_errors=data[2])
-        if frame.transport == TR_NONE and (frame.payload or frame.mcu_errors != MCU_ERROR_NO_PROTOCOL):
-            raise ParseError("unselected protocol requires MCU FF and no value bytes")
+        if frame.transport == TR_NONE and frame.mcu_errors != MCU_ERROR_NO_PROTOCOL:
+            raise ParseError("unselected protocol requires MCU FF")
         if frame.mcu_errors != MCU_ERROR_NO_PROTOCOL and frame.mcu_errors & 0x40:
             frame.flags |= HDR_DROPPED
         return frame

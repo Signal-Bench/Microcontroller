@@ -106,9 +106,13 @@ The command task shares the capture task's SPI mutex. The existing `5C` read/ACK
 block and all data framing are unchanged. FPGA gateware must decode that short
 transaction; older images ignore MOSI or do not implement selector commands.
 SPI success confirms transmission, not a mode change inside the FPGA.
-Before a valid selector is transmitted for the current BLE connection, capture
-payloads are withheld. Telemetry instead sends a five-byte packet once per second:
-`[battery] [FPGA errors] FF FF 00` (MCU error and protocol are `FF`, value length is zero).
+Before a valid selector is transmitted for the current BLE connection, captured
+values still stream with protocol and MCU error `FF`:
+`[battery] [FPGA errors] FF FF [length] [captured bytes...]`.
+Length counts the actual captured bytes; the MCU `FF` sentinel does not imply
+an empty payload. An additional five-byte heartbeat repeats once per second
+while unselected: `[battery] [FPGA errors] FF FF 00`. Nonempty packets require
+the normal negotiated MTU and BLE flow-control capacity.
 
 ## Diagnostics
 

@@ -9,10 +9,12 @@ layout, error codes, examples and data packing. Byte 4 counts only bytes startin
 at byte 5. The body contains no inner TLV type/length bytes or record metadata.
 CAN IDs, UART channel/baud, timestamps and SPI settings are omitted.
 
-Before selection: `[battery] [FPGA errors] FF FF 00`, with no following values.
-MCU `FF` means "no data type protocol received" and is a whole-byte sentinel.
-This repeats once per second while subscribed until a valid selector is sent on
-MOSI. See [BLE_CONTROL_PROTOCOL.md](docs/BLE_CONTROL_PROTOCOL.md).
+Before selection: `[battery] [FPGA errors] FF FF [length] [captured bytes...]`.
+Both length and values are sent, while protocol and MCU error remain `FF`.
+MCU `FF` means "no data type protocol received" and is a whole-byte sentinel,
+not a claim that data is absent. A header-only `FF FF 00` heartbeat also repeats
+once per second until a selector is sent on MOSI. See
+[BLE_CONTROL_PROTOCOL.md](docs/BLE_CONTROL_PROTOCOL.md).
 
 The visualizer displays/logs current raw values and also reads archived v1/v2
 captures. All TLV tables below are **historical**, including their IDs, settings

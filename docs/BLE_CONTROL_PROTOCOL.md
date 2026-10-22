@@ -19,11 +19,14 @@ Discover the updated service/characteristics after installing this firmware.
 If an OS caches the previous GATT table, refresh its service cache/re-pair the
 device as needed. Use UUIDs rather than hardcoded attribute handles.
 
-On boot and each new BLE connection, capture telemetry defaults to protocol
-`FF`, MCU error `FF` ("no data type protocol received"), and no value bytes.
-While subscribed, the app receives `[battery] [FPGA errors] FF FF 00` once
-per second until a valid command's MOSI transfer succeeds. No captured payload
-is sent while unselected. `FF` is not a valid app selector or MOSI command.
+On boot and each new BLE connection, protocol defaults to `FF` and MCU error
+`FF` ("no data type protocol received"). Captured bytes are sent with the real
+length and values even while unselected:
+`[battery] [FPGA errors] FF FF [length] [captured bytes...]`.
+Normal notification subscription, MTU and flow-control requirements still apply.
+An additional `[battery] [FPGA errors] FF FF 00` heartbeat repeats once per second
+until a valid command's MOSI transfer succeeds. MCU `FF` does not imply empty
+values. `FF` is not a valid app selector or MOSI command.
 
 ## App writes
 

@@ -49,9 +49,8 @@ static inline bool sb_wire_apply_status(uint8_t *out, size_t frame_len,
         (status->battery_pct > 100u && status->battery_pct != SB_WIRE_BATTERY_UNKNOWN)) {
         return false;
     }
-    if (out[SB_WIRE_LENGTH_OFFSET] != frame_len - SB_WIRE_HEADER_LEN ||
-        (out[SB_WIRE_PROTOCOL_OFFSET] == SB_BUS_NONE && frame_len != SB_WIRE_HEADER_LEN)) {
-        return false; // Unselected packets never carry value bytes.
+    if (out[SB_WIRE_LENGTH_OFFSET] != frame_len - SB_WIRE_HEADER_LEN) {
+        return false;
     }
     out[0] = status->battery_pct;
     out[1] |= status->fpga_errors;
@@ -63,12 +62,32 @@ static inline bool sb_wire_apply_status(uint8_t *out, size_t frame_len,
     return true;
 }
 
+// Before selection, forward captured values with unknown protocol and the FF
+// MCU sentinel. After selection, retain the encoder's actual protocol; an old
+// unselected heartbeat must not be sent after a command has completed.
+static inline bool sb_wire_prepare_notification(uint8_t *out, size_t frame_len,
+                                                sb_bus_type_t selected_protocol,
+                                                const sb_wire_status_t *status)
+{
+    if (out == NULL || frame_len < SB_WIRE_HEADER_LEN ||
+        (selected_protocol != SB_BUS_NONE && out[SB_WIRE_PROTOCOL_OFFSET] == SB_BUS_NONE)) {
+        return false;
+    }
+    if (!sb_wire_apply_status(out, frame_len, status)) {
+        return false;
+    }
+    if (selected_protocol == SB_BUS_NONE) {
+        out[SB_WIRE_PROTOCOL_OFFSET] = SB_BUS_NONE;
+        out[2] = SB_MCU_ERROR_NO_PROTOCOL;
+    }
+    return true;
+}
+
 static inline bool sb_wire_write_header(uint8_t *out, size_t frame_len,
                                         uint8_t transport, uint8_t flags, uint16_t seq)
 {
     if (out == NULL || frame_len < SB_WIRE_HEADER_LEN || frame_len > SB_WIRE_MAX_FRAME_LEN ||
-        (flags & ~0x03u) != 0u ||
-        (transport == SB_BUS_NONE && frame_len != SB_WIRE_HEADER_LEN)) {
+        (flags & ~0x03u) != 0u) {
         return false;
     }
     (void)seq; // Retained as an internal retry counter; absent from the wire.

@@ -49,8 +49,45 @@ static void check_values(const uint8_t *data, uint8_t len)
     assert(memcmp(&sent_frame[5], data, len) == 0);
 }
 
+static void check_protocol_selection(void)
+{
+    uint8_t packet[SB_STREAM_MAX_PAYLOAD];
+    uint8_t values[239];
+    for (size_t i = 0; i < sizeof(values); i++) values[i] = (uint8_t)i;
+    const sb_wire_status_t status = {.battery_pct = 57, .fpga_errors = SB_FPGA_ERROR_CRC,
+                                      .mcu_errors = SB_MCU_ERROR_BLE};
+    for (uint8_t protocol = SB_BUS_I2C; protocol < SB_BUS_COUNT; protocol++) {
+        assert(sb_wire_write_header(packet, sizeof(packet), protocol, SB_STREAM_FLAG_DROPPED, 0));
+        packet[1] = SB_FPGA_ERROR_DROPPED;
+        memcpy(packet + 5, values, sizeof(values));
+        assert(sb_wire_prepare_notification(packet, sizeof(packet), SB_BUS_NONE, &status));
+        const uint8_t unknown_header[] = {0x39, 0x14, 0xFF, 0xFF, 0xEF};
+        assert(memcmp(packet, unknown_header, sizeof(unknown_header)) == 0);
+        assert(memcmp(packet + 5, values, sizeof(values)) == 0);
+        assert(!sb_wire_prepare_notification(packet, sizeof(packet), SB_BUS_CAN, &status));
+
+        // A valid selection exposes the encoder's actual protocol and error
+        // bits, without changing any length or captured byte.
+        assert(sb_wire_write_header(packet, sizeof(packet), protocol, SB_STREAM_FLAG_DROPPED, 0));
+        assert(sb_wire_prepare_notification(packet, sizeof(packet), SB_BUS_CAN, &status));
+        const uint8_t known_header[] = {0x39, 0x04, 0x48, protocol, 0xEF};
+        assert(memcmp(packet, known_header, sizeof(known_header)) == 0);
+        assert(memcmp(packet + 5, values, sizeof(values)) == 0);
+    }
+    // Binary data can accompany FF directly, even if it resembles old tags.
+    uint8_t unknown[] = {0xFF, 0, 0xFF, 0xFF, 4, 0, 0xFF, 1, 1};
+    assert(sb_wire_prepare_notification(unknown, sizeof(unknown), SB_BUS_NONE, &status));
+    const uint8_t expected[] = {0x39, 4, 0xFF, 0xFF, 4, 0, 0xFF, 1, 1};
+    assert(memcmp(unknown, expected, sizeof(expected)) == 0);
+    unknown[4]--;
+    assert(!sb_wire_prepare_notification(unknown, sizeof(unknown), SB_BUS_NONE, &status));
+    assert(!sb_wire_prepare_notification(NULL, sizeof(unknown), SB_BUS_NONE, &status));
+    assert(!sb_wire_prepare_notification(unknown, 4, SB_BUS_NONE, &status));
+}
+
 int main(void)
 {
+    check_protocol_selection();
     uint8_t raw[64];
     const uint8_t binary[] = {0x00, 0xFF, 0x2E, 0x53, 0x42, 0x44, 0xFE, 0x0D, 0x0A};
     check_values(binary, sizeof(binary));

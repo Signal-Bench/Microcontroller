@@ -193,7 +193,7 @@ static bool sb_ble_link_ready(void)
 
 bool sb_ble_stream_ready(void)
 {
-    if (!sb_ble_link_ready() || sb_ble_control_get_protocol() == SB_BUS_NONE) {
+    if (!sb_ble_link_ready()) {
         return false;
     }
 #if CONFIG_SIGNALBENCH_SPI_LIVE_FPGA && CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS
@@ -258,13 +258,11 @@ bool sb_ble_send_data_stream(const uint8_t *data, size_t len)
     if (!sb_ble_link_ready() || notify_congested) {
         return false;
     }
-    // Unknown-protocol telemetry is header-only and fits the default ATT MTU.
-    // Never send a captured payload before this app selects a usable protocol.
-    if (data[SB_WIRE_PROTOCOL_OFFSET] == SB_BUS_NONE) {
-        if (len != SB_WIRE_HEADER_LEN || sb_ble_control_get_protocol() != SB_BUS_NONE) {
-            return false;
-        }
-    } else if (!sb_ble_stream_ready()) {
+    // The empty unselected heartbeat fits the default ATT MTU. Captured values
+    // stream before selection too, subject to the normal payload/MTU limits.
+    const bool empty_default = data[SB_WIRE_PROTOCOL_OFFSET] == SB_BUS_NONE &&
+                               len == SB_WIRE_HEADER_LEN;
+    if (!empty_default && !sb_ble_stream_ready()) {
         return false;
     }
 
@@ -285,11 +283,11 @@ bool sb_ble_send_data_stream(const uint8_t *data, size_t len)
         return false;
     }
 
-    // Every transport gets the latest three status bytes at the BLE boundary.
-    // Keep the caller's buffered frame intact for retries, and retain packet-specific errors.
+    // Apply status and mask protocol as FF until the app selects one. Length and
+    // values remain intact; keep the caller's frame unchanged for retries.
     memcpy(packet, data, len);
     const sb_wire_status_t status = sb_current_wire_status();
-    if (!sb_wire_apply_status(packet, len, &status)) {
+    if (!sb_wire_prepare_notification(packet, len, sb_ble_control_get_protocol(), &status)) {
         return false;
     }
 

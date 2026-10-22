@@ -307,7 +307,7 @@ static void test_spi_guards(void)
     assert(sb_fpga_spi_send_mode(DEVICE, NULL, SB_BUS_CAN) == ESP_ERR_INVALID_STATE);
     assert(spi_calls == before && !locked);
 }
-static void test_unselected_failures_and_empty_payload(void)
+static void test_unselected_failures_and_payload(void)
 {
     reconnect_client();
     uint8_t value = 0xFF;
@@ -326,7 +326,11 @@ static void test_unselected_failures_and_empty_payload(void)
 
     uint8_t with_payload[7] = {0x39, 0x00, 0xFF, 0xFF, 0x02, 0x22, 0x00};
     const sb_wire_status_t status = {.battery_pct = 57};
-    assert(!sb_wire_write_header(with_payload, sizeof(with_payload), SB_BUS_NONE, 0, 0));
+    assert(sb_wire_write_header(with_payload, sizeof(with_payload), SB_BUS_NONE, 0, 0));
+    assert(sb_wire_apply_status(with_payload, sizeof(with_payload), &status));
+    const uint8_t golden_payload[] = {0x39, 0x00, 0xFF, 0xFF, 0x02, 0x22, 0x00};
+    assert(memcmp(with_payload, golden_payload, sizeof(golden_payload)) == 0);
+    with_payload[4]++;
     assert(!sb_wire_apply_status(with_payload, sizeof(with_payload), &status));
     disconnect_client();
     assert(sb_ble_control_get_protocol() == SB_BUS_NONE);
@@ -341,7 +345,7 @@ int main(void)
     test_queue_and_sessions(); puts("PASS queue backpressure and stale-session cancellation");
     test_results_and_retry(); puts("PASS results, retry, timeout, disconnect, mutex and SPI failure handling");
     test_spi_guards(); puts("PASS SPI argument guards");
-    test_unselected_failures_and_empty_payload(); puts("PASS FF defaults, exact empty packet, protocol selection and reconnect/failure handling");
+    test_unselected_failures_and_payload(); puts("PASS FF defaults with empty or populated values, protocol selection and reconnect/failure handling");
     vQueueDelete(s_queue);
     return 0;
 }

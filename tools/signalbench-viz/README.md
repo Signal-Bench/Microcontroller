@@ -165,8 +165,9 @@ boots on battery at the start of the test.
   The maximum packet size is 244 bytes. See
   [the current wire format](../../docs/STATUS_TLV_PACKET_FORMAT.md).
 - There is no magic/version/sequence in current packets. Protocol `FF` requires
-  length zero and MCU error `FF` (no data type protocol received). All other
-  value bytes are opaque; even tag-looking bytes are retained verbatim.
+  MCU error `FF` (no data type protocol received), but permits a real length
+  and captured values. The Captured values view and `values.csv` retain these
+  unknown-protocol bytes too; tag-looking bytes remain verbatim.
   Sequence-gap statistics apply only to archived packets with sequences.
 - Replay also accepts archived SB v1 and v2 formats. V1 has an eight-byte
   header and required Transport TLV; v2 has a seven-byte header with transport

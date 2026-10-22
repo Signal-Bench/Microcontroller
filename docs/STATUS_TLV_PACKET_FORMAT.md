@@ -31,21 +31,36 @@ byte order is preserved; the envelope imposes no numeric endianness on values.
 
 ## Default before protocol selection
 
-On boot and each new BLE connection, protocol defaults to **`FF`**. While the app
-subscribes, the ESP32 sends this header-only packet once per second, including at
-the default ATT MTU:
+On boot and each new BLE connection, protocol defaults to **`FF`**. Captured
+values still stream while subscribed and the normal payload/MTU requirements
+are met. Protocol and MCU error remain `FF`, with a real length and values:
 
 ```text
-[battery %] [FPGA errors] FF FF 00
+[battery %] [FPGA errors] FF FF [length] [captured bytes...]
 ```
 
-No bytes or padding follow it. MCU `FF` means **"no data type protocol received"**.
-Check the whole-byte sentinel before decoding error bits; it does not mean all
-individual errors or packet loss. Battery and FPGA status remain meaningful.
+For example, four captured bytes at 95% battery and no FPGA errors:
 
-Capture notifications start after a valid `00`?`04` command is transmitted on
-MOSI. A failed command leaves the previous selection unchanged. Disconnect
-resets BLE selection. Command `FF` is invalid. See
+```text
+5F 00 FF FF 04 DE AD BE EF
+```
+
+MCU `FF` means **"no data type protocol received"**. It does not mean that values
+are absent. Check the whole-byte sentinel before decoding error bits; it does
+not mean all individual errors or packet loss. Battery and FPGA status remain
+meaningful. The receiver may display/log these opaque bytes, but must not assign
+them a bus decoder from protocol `FF` alone.
+
+An additional header-only heartbeat repeats once per second while unselected,
+including at the default ATT MTU: `[battery %] [FPGA errors] FF FF 00`. No padding
+follows that heartbeat. Captured data is never synthesized to fill an empty
+packet. Nonempty capture packets still require the normal MTU and buffer space.
+
+A valid `00`-`04` command is sent on MOSI. Once its transfer succeeds, subsequent
+capture packets retain the encoder's actual protocol code. The sender does not
+blindly relabel a raw SPI payload as CAN or UART. A failed command leaves the
+previous selection unchanged; disconnect resets selection to `FF` without
+requiring future capture values to be empty. Command `FF` remains invalid. See
 [BLE_CONTROL_PROTOCOL.md](BLE_CONTROL_PROTOCOL.md) for writes and results.
 
 Standalone battery/link-statistics test packets are retired. Production sends
@@ -56,6 +71,7 @@ continue independently.
 
 | Protocol | Value bytes |
 | --- | --- |
+| Unselected `FF` | Captured values from the active source; protocol identity has not been received |
 | I2C `00` | Captured data bytes; compact START/address/STOP tokens are consumed internally |
 | SPI `01` | Raw sample bytes, with no chip-select or mode fields |
 | DIO `02` | Sampled digital state; the current P1.10 record adapter sends `02` for high, `00` for low (bit 1), without edge counts/timestamps |
@@ -68,7 +84,7 @@ cannot be recovered from this values-only format. Packet boundaries are batching
 boundaries and do not identify CAN frames or UART messages. Empty CAN records
 can produce a selected-protocol header with length zero; errors still apply.
 
-The current raw FPGA build forwards its samples as SPI. Changing the app selector
+After selection, the current raw FPGA build labels its samples as SPI. Changing the app selector
 sends a command; it does not prove the FPGA switched or define another raw decoder.
 A records build recognizes CAN/UART/DIO input records and emits their captured
 values with the matching protocol code. Matching FPGA selector support is required.

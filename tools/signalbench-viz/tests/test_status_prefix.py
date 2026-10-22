@@ -38,11 +38,20 @@ def test_no_protocol_default_is_empty_and_not_a_dropped_frame():
     assert sb.build_status_frame(sb.tlv(sb.T_TRANSPORT, b"\xFF"), 57, 0x80, 0xFF) == raw
 
 
-@pytest.mark.parametrize("raw", ["39 80 00 FF 00", "39 80 FF FF 02 22 00",
-                                  "39 80 FF FF 03 22 01 42"])
-def test_no_protocol_rejects_payload_or_missing_error(raw):
+@pytest.mark.parametrize("raw", ["39 80 00 FF 00", "39 80 40 FF 02 22 00"])
+def test_no_protocol_rejects_missing_error(raw):
     with pytest.raises(sb.ParseError, match="unselected protocol"):
         sb.parse_frame(bytes.fromhex(raw), packet_format="status")
+
+
+@pytest.mark.parametrize("values", [b"", bytes.fromhex("00 FF 01 01 03 22 00"), bytes(range(239))])
+def test_no_protocol_keeps_length_and_values(values):
+    raw = bytes([57, 4, 255, 255, len(values)]) + values
+    frame = sb.parse_frame(raw, packet_format="status")
+    assert frame.transport == sb.TR_NONE and frame.payload == values
+    assert frame.mcu_error_message == "no data type protocol received"
+    assert frame.flags == 0 and not frame.can and not frame.uart
+    assert sb.build_value_frame(sb.TR_NONE, values, 57, 4) == raw
 
 
 def test_no_protocol_pipeline_does_not_count_capture_data_or_loss(tmp_path):
@@ -144,6 +153,8 @@ def test_all_protocol_values_and_empty_default_roundtrip_csv(tmp_path):
     start = 1_760_000_000.0
     pipeline = app.Pipeline(str(tmp_path / "raw"), start, "ble:test")
     packets = [sb.build_value_frame(sb.TR_NONE, battery_pct=255, fpga_errors=128)]
+    packets.append(sb.build_value_frame(sb.TR_NONE, bytes(range(239)), 57, 4))
+    packets.append(sb.build_value_frame(sb.TR_NONE, bytes(range(239, 256)), 57, 4))
     # Includes NUL, FF and tag-looking bytes, spanning the maximum value length.
     for protocol in range(5):
         for values in (bytes(range(239)), bytes(range(239, 256)), b""):
@@ -152,7 +163,7 @@ def test_all_protocol_values_and_empty_default_roundtrip_csv(tmp_path):
         pipeline.on_packet(start, packet)
     summary = pipeline.close(start + 1)
     assert summary["parse_errors"] == 0
-    assert summary["value_bytes"] == 5 * 256 and summary["value_packets"] == len(packets)
+    assert summary["value_bytes"] == 6 * 256 and summary["value_packets"] == len(packets)
     assert summary["can_records"] == 0 and not any(c.bytes for c in pipeline.uart.values())
     replay = tmp_path / "raw.jsonl"
     subprocess.run([sys.executable, os.path.join(HERE, "csv2replay.py"), pipeline.run_dir, str(replay)], check=True)

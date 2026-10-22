@@ -23,7 +23,7 @@ typedef void (*sb_control_idle_fn)(void);
 
 // Initialize before advertising. select runs only on the control task.
 // idle runs once per second while connected without a usable protocol. It
-// sends the five-byte empty/default telemetry packet, not a command result.
+// sends a five-byte heartbeat; captured values also stream separately with FF.
 esp_err_t sb_ble_control_init(sb_control_select_fn select, sb_control_idle_fn idle);
 // FF on boot and every new connection until a selector is transmitted.
 sb_bus_type_t sb_ble_control_get_protocol(void);
