@@ -175,7 +175,7 @@ typedef struct {
     bool rw, rstart, stop, timeout, dropped, cont;
     uint8_t addr, len;
     uint8_t data[8];
-    uint16_t ack; /* bit 8 address ACK, bits 7:0 data */
+    uint16_t ack; /* BLE order: bit 8 address ACK, bit k = data byte k. Record stores FPGA order. */
     uint32_t ts;
 } adv_i2c_t;
 void adv_i2c_rec(uint8_t out[I2C_REC_LEN], const adv_i2c_t *r);

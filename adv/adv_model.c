@@ -369,6 +369,15 @@ void adv_dio_rec(uint8_t o[DIO_REC_LEN], const adv_dio_t *d) {
     o[7] = 0x1D;
 }
 
+/* BLE ack (bit k = data byte k) -> FPGA record (bit 7 = data byte 0). */
+static uint16_t i2c_ack_to_fpga(uint16_t ble) {
+    uint16_t fpga = (uint16_t)(ble & 0x0100u);
+    for (unsigned k = 0; k < 8u; k++) {
+        if ((ble & (uint16_t)(1u << k)) != 0u) fpga = (uint16_t)(fpga | (uint16_t)(1u << (7u - k)));
+    }
+    return fpga;
+}
+
 void adv_i2c_rec(uint8_t o[I2C_REC_LEN], const adv_i2c_t *r) {
     memset(o, 0, I2C_REC_LEN);
     o[0] = 0xB2;
@@ -377,8 +386,9 @@ void adv_i2c_rec(uint8_t o[I2C_REC_LEN], const adv_i2c_t *r) {
     o[2] = r->addr & 0x7F;
     o[3] = r->len;
     memcpy(o + 4, r->data, 8);
-    o[12] = (r->ack >> 8) & 0x01;
-    o[13] = r->ack & 0xFF;
+    uint16_t fpga_ack = i2c_ack_to_fpga(r->ack);
+    o[12] = (fpga_ack >> 8) & 0x01;
+    o[13] = fpga_ack & 0xFF;
     adv_put_be32(o + 14, r->ts);
     o[18] = 0;
     o[19] = 0x2B;

@@ -81,8 +81,9 @@ static void test_records(void) {
     adv_i2c_t i = {.rw = true, .stop = true, .addr = 0x50, .len = 2, .data = {0xDE, 0xAD},
                    .ack = 0x101, .ts = 5};
     adv_i2c_rec(r, &i);
+    /* logical ack 0x101 (addr + data byte 0) is FPGA order 0x0180 (bit 8 + bit 7) */
     const uint8_t ie[20] = {0xB2, 0xA0, 0x50, 2, 0xDE, 0xAD, 0, 0, 0, 0,
-                            0, 0, 0x01, 0x01, 0, 0, 0, 5, 0, 0x2B};
+                            0, 0, 0x01, 0x80, 0, 0, 0, 5, 0, 0x2B};
     adv_mem_eq("I2C record", r, 20, ie, 20);
     adv_spi_t s = {.cs_end = true, .count = 1, .mosi = {0x9F}, .miso = {0xEF}, .ts = 0x100};
     adv_spi_rec(r, &s);

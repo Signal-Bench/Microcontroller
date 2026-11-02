@@ -143,7 +143,9 @@ static void test_dio(void)
 static void test_i2c(void)
 {
     // Write to 0x50: 2 data bytes, address ACK + both ACKed, STOP, ts 0x01020304.
-    const uint8_t rec[20] = {0xB2, 0x20, 0x50, 2, 0x10, 0x20, 0, 0, 0, 0, 0, 0, 0x01, 0x03,
+    // Record ACK is FPGA order: bit 8 address, bit 7 = data byte 0, bit 6 = data byte 1
+    // (0x01C0). Decoded BLE ack is 0x0103 (bit k = data byte k).
+    const uint8_t rec[20] = {0xB2, 0x20, 0x50, 2, 0x10, 0x20, 0, 0, 0, 0, 0, 0, 0x01, 0xC0,
                              0x01, 0x02, 0x03, 0x04, 0x00, 0x2B};
     sb_i2c_record_t r[2];
     CHECK(sb_i2c_rec_decode(rec, &r[0]));

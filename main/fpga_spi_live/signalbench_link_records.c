@@ -59,14 +59,31 @@ bool sb_uart_rec_decode(const uint8_t rec[SB_UART_REC_LEN], sb_uart_record_t *ou
     return true;
 }
 
+// IDC2 is the PLL pin. The FPGA forces bit 1 to 0; mask it here too.
+#define SB_DIO_IDC2_BIT 0x02u
+
+// FPGA ACK (record bytes 12-13, big-endian): bit 8 = address ACK,
+// bit 7 = data byte 0 ... bit 0 = data byte 7.
+// BLE / sb_i2c_record_t.ack: bit 8 = address ACK, bit k = data byte k.
+static uint16_t i2c_ack_from_fpga(uint16_t fpga)
+{
+    uint16_t ble = (uint16_t)(fpga & 0x0100u);
+    for (unsigned k = 0; k < 8u; k++) {
+        if ((fpga & (uint16_t)(1u << (7u - k))) != 0u) {
+            ble = (uint16_t)(ble | (uint16_t)(1u << k));
+        }
+    }
+    return ble;
+}
+
 bool sb_dio_rec_decode(const uint8_t rec[SB_DIO_REC_LEN], sb_dio_record_t *out)
 {
     if (rec == NULL || out == NULL ||
         rec[0] != SB_DIO_REC_START || rec[SB_DIO_REC_LEN - 1u] != SB_DIO_REC_END) {
         return false;
     }
-    out->levels = rec[1];
-    out->edges = rec[2];
+    out->levels = (uint8_t)(rec[1] & (uint8_t)~SB_DIO_IDC2_BIT);
+    out->edges = (uint8_t)(rec[2] & (uint8_t)~SB_DIO_IDC2_BIT);
     out->timestamp = get_be32(&rec[3]);
     return true;
 }
@@ -81,7 +98,7 @@ bool sb_i2c_rec_decode(const uint8_t rec[SB_I2C_REC_LEN], sb_i2c_record_t *out)
     out->addr = (uint8_t)(rec[2] & 0x7Fu);
     out->len = (rec[3] > SB_I2C_MAX_DATA) ? (uint8_t)SB_I2C_MAX_DATA : rec[3];
     memcpy(out->data, &rec[4], SB_I2C_MAX_DATA);
-    out->ack = (uint16_t)((((uint16_t)rec[12] << 8) | rec[13]) & 0x01FFu);
+    out->ack = i2c_ack_from_fpga((uint16_t)(((uint16_t)rec[12] << 8) | rec[13]));
     out->timestamp = get_be32(&rec[14]);
     return true;
 }

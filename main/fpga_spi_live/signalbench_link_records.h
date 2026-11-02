@@ -17,7 +17,8 @@
 //                     timestamp u32 BE (us, start-bit edge) | 5A
 // DIO record, 8 B:    D1 | levels | edge mask | timestamp u32 BE (us) | 1D
 // I2C record, 20 B:   B2 | {rw,rstart,stop,timeout,dropped,cont,res,res} | addr (6:0) | len 0-8 |
-//                     data[8] | ack u16 BE (bit 8 address, bits 7:0 data) | timestamp u32 BE | 00 | 2B
+//                     data[8] | ack u16 BE (bit 8 address, bit 7 = data byte 0 .. bit 0 = data byte 7) |
+//                     timestamp u32 BE | 00 | 2B. Decoded ack reverses data bits: bit k = data byte k.
 // SPI record, 24 B:   A6 | {cs_end,cont,res,res,dropped,res,res,res} | count 0-8 | mosi[8] | miso[8] |
 //                     timestamp u32 BE (us, at CS assert) | 6A
 //
@@ -188,7 +189,7 @@ typedef struct {
 
 typedef struct {
     uint32_t timestamp;   // us, at START
-    uint16_t ack;         // bit 8 address ACK, bits 7:0 data bytes 0-7
+    uint16_t ack;         // BLE order: bit 8 address ACK, bit k = data byte k
     uint8_t flags;        // record byte 1, verbatim
     uint8_t addr;         // 7-bit
     uint8_t len;          // 0..8 (clamped)

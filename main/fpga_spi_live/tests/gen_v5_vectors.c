@@ -178,12 +178,26 @@ static void dio(uint8_t levels, uint8_t edges, uint32_t ts)
     push(r, 8);
 }
 
+// ack is BLE order (bit k = data byte k). The record stores FPGA order
+// (bit 7 = data byte 0). The firmware converts it back.
+static uint16_t i2c_ack_to_fpga(uint16_t ble)
+{
+    uint16_t fpga = (uint16_t)(ble & 0x0100u);
+    for (unsigned k = 0; k < 8u; k++) {
+        if ((ble & (uint16_t)(1u << k)) != 0u) {
+            fpga = (uint16_t)(fpga | (uint16_t)(1u << (7u - k)));
+        }
+    }
+    return fpga;
+}
+
 static void i2c(uint8_t flags, uint8_t addr, const uint8_t *data, uint8_t len, uint16_t ack, uint32_t ts)
 {
     uint8_t r[20] = {0xB2, flags, addr, len};
+    uint16_t fpga_ack = i2c_ack_to_fpga(ack);
     for (int i = 0; i < len && i < 8; i++) r[4 + i] = data[i];
-    r[12] = (uint8_t)(ack >> 8);
-    r[13] = (uint8_t)ack;
+    r[12] = (uint8_t)(fpga_ack >> 8);
+    r[13] = (uint8_t)fpga_ack;
     put_be32(&r[14], ts);
     r[19] = 0x2B;
     push(r, 20);

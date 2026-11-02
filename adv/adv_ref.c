@@ -314,7 +314,13 @@ static void emit(const uint8_t *r) {
         g_begin();
         o[p++] = 0x20; o[p++] = 1; o[p++] = (uint8_t)((r[2] & 0x7F) << 1 | r[1] >> 7);
         if (r[3]) { o[p++] = 0x21; o[p++] = r[3]; memcpy(o + p, r + 4, r[3]); p += r[3]; }
-        o[p++] = 0x22; o[p++] = 2; o[p++] = r[13]; o[p++] = r[12] & 1;
+        { /* FPGA bit 7 = data byte 0 ... bit 0 = data byte 7; BLE bit k = data byte k */
+            uint16_t fpga_ack = (uint16_t)(((uint16_t)(r[12] & 1) << 8) | r[13]);
+            uint16_t ble_ack = (uint16_t)(fpga_ack & 0x0100u);
+            for (unsigned k = 0; k < 8u; k++)
+                if (fpga_ack & (uint16_t)(1u << (7u - k))) ble_ack = (uint16_t)(ble_ack | (uint16_t)(1u << k));
+            o[p++] = 0x22; o[p++] = 2; o[p++] = (uint8_t)ble_ack; o[p++] = (uint8_t)(ble_ack >> 8);
+        }
         uint8_t st = (uint8_t)((r[1] >> 6 & 1) | (r[1] >> 5 & 1) << 1 | (r[1] >> 4 & 1) << 2 | (r[1] >> 2 & 1) << 3 | (r[1] >> 3 & 1) << 4);
         o[p++] = 0x23; o[p++] = 1; o[p++] = st;
         o[p++] = 0x24; o[p++] = 4; adv_put_le32(o + p, adv_be32(r + 14)); p += 4;

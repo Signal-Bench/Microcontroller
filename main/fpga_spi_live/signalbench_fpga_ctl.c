@@ -413,9 +413,7 @@ static uint32_t on_reply(sb_fctl_t *c, const sb_fpga_link_frame_t *f)
         return 0u;
     }
 
-    // A confirmed write. Settings, PROTO_SEL, the trigger and CTRL can all
-    // restart the capture (offset back to 0) or change the stream: resync.
-    ev |= SB_FCTL_EV_UNSYNC;
+    // CTRL does not reset the stream offset (FPGA spec section 5).
     if (op->addr == SB_FREG_CTRL) {
         ctrl_confirmed(c, op->value);
         return ev;
@@ -424,8 +422,27 @@ static uint32_t on_reply(sb_fctl_t *c, const sb_fpga_link_frame_t *f)
     if (i < 0) {
         return ev;
     }
+    const uint32_t prev = c->fpga[i];
+    const bool changing = (f->reg_value != prev);
     c->fpga[i] = f->reg_value;
     c->known_mask |= (uint16_t)(1u << i);
+    // Resync once, on the REG_OK of a write that changed the register (lead
+    // decision 3), including a read-back the FPGA clamped. A same-value retry
+    // is not a restart; a lost confirm arrives as ACK_REJECTED.
+    if (changing) {
+        ev |= SB_FCTL_EV_UNSYNC;
+        // Changed setting while a recording waits or downloads: the FPGA goes
+        // IDLE and drops it. Stay idle; the app re-arms (M6, F1). arm_fresh
+        // means ARM was asked for and not written yet, so a settings write
+        // while still IDLE must not cancel the arm.
+        if (c->state == SB_FSTATE_IDLE && !c->arm_fresh &&
+            (c->rec_phase == SB_FREC_ARM || c->rec_phase == SB_FREC_DONE ||
+             c->rec_phase == SB_FREC_DOWNLOAD)) {
+            c->rec_phase = SB_FREC_NONE;
+            c->armed_seen = false;
+            c->pending_download = false;
+        }
+    }
     if (f->reg_value == op->value) {
         c->stats.confirmed++;
         c->mism[i] = 0u;
@@ -542,12 +559,20 @@ uint32_t sb_fctl_on_frame(sb_fctl_t *c, const sb_fpga_link_frame_t *f)
     c->state = f->cap_status & SB_FSTATUS_STATE_MASK;
     c->state_valid = true;
 
-    // RESTARTED is sticky until STATUS is read: act on its rising edge only.
+    // RESTARTED stays set until a STATUS read. Resync once per restart:
+    // the REG_OK of our changing write, or ACK_REJECTED if that frame was
+    // lost. Later frames that still show RESTARTED are not another resync.
     if (restarted && !c->restarted_prev) {
-        ev |= SB_FCTL_EV_UNSYNC;
         c->stats.restarts++;
     }
     c->restarted_prev = restarted;
+    // A lost confirm: we asked the link to expect ACK_REJECTED. That frame's
+    // samples are dropped (f->lost stays clear) and the next frame is the new
+    // stream. An unexpected reject (reboot, f->lost) is already taken by the
+    // link as expected = start, and its payload is real data.
+    if ((f->status & SB_FPGA_LINK_ST_ACK_REJECTED) != 0u && !f->lost) {
+        ev |= SB_FCTL_EV_UNSYNC;
+    }
 
     if (c->inflight_valid) {
         ev |= on_reply(c, f);
