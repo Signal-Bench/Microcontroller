@@ -1,6 +1,7 @@
 # SignalBench FPGA SPI Live Bring-up
 
-This folder reads the FPGA's sample stream over SPI and forwards it to BLE.
+This folder reads the FPGA's sniffer records over SPI and forwards them to BLE as
+SignalBench protocol v3 notifications ([contract](../../docs/PROTOCOL_V3_CONTRACT.md)).
 The FPGA side is `spi_frame_stream/` in the fpga-code repo. Its
 [`README.md`](https://github.com/Signal-Bench/fpga-code/blob/feat/spi-frame-stream/spi_frame_stream/README.md)
 is the protocol spec; `signalbench_fpga_link.c` implements the MCU half of it.
@@ -51,9 +52,10 @@ default 2048 bytes):
 1. The MCU builds a 10-byte control block at the start of MOSI: magic `5C`,
    **ack** (offset of the next sample it needs), read length, flags, CRC-16.
    The rest of MOSI is zero.
-2. The FPGA answers on MISO in the same transfer: `A5 5A 01`, start offset,
-   sample count, cumulative drop count, status, the samples, CRC-16, then
-   `FF` padding.
+2. The FPGA answers on MISO in the same transfer: `A5 5A 01`, the config echo
+   `gen probe_mode` (bytes 3-4, protocol v3; `00 00` on older gateware), six `00`,
+   start offset, sample count, cumulative drop count, status, the samples, CRC-16,
+   then `FF` padding. The parser does not check bytes 3-10; the CRC covers them.
 3. The FPGA frees samples only when an ack covers them. A frame that fails
    the sync, length or CRC check is ignored: the MCU changes nothing, sends
    the same ack again, and the FPGA resends. Resent samples the MCU already
@@ -66,12 +68,12 @@ The only way to lose data is the FPGA's 128 KB buffer filling up, about one
 second at 1 Mbps. Those drops are counted by the FPGA and reported in every
 frame.
 
-With the FPGA's fake sensor (an incrementing 16-bit counter) and
-`CONFIG_SIGNALBENCH_FPGA_SPI_CHECK_COUNTER=y`, the reader checks every sample.
-Any gap the FPGA did not report as a drop counts as `unexplained`.
+The only loss on the link itself is the FPGA buffer filling up; those drops are
+counted by the FPGA (in records, for the sniffer gateware) and reported in every frame.
+They become the Overflow TLV `03` of the next notification.
 
-Throughput at 2 MHz with 2048-byte reads: 2024 payload bytes per 8.2 ms
-transfer, a **1.98 Mbps** ceiling, about 2x the 1 Mbps the sensor produces.
+At 1 MHz SCK (the board profile) a 2048-byte read carries 2024 payload bytes in
+about 16.4 ms.
 
 ### DMA and cache
 
@@ -87,114 +89,106 @@ driver handles it for buffers from `spi_bus_dma_memory_alloc()`. The CPU only
 touches a buffer before `spi_device_transmit()` starts or after it returns,
 never while DMA owns it.
 
-### Output Shape
+## Records and notifications (protocol v3)
 
-New samples are wrapped in SignalBench packets (five-byte battery/FPGA-error/
-MCU-error/protocol/length header followed only by captured sample bytes), in chunks of up
-to 238 bytes, so a chunk never splits a 16-bit sample. A frame is
-`5 + chunk` bytes; the phone must negotiate ATT MTU of at least 246
-for full chunks. Only new samples are forwarded: the header, CRC and padding
-are stripped, and duplicates from resends are dropped.
+The link payload is a stream of fixed-length records, demultiplexed by start byte
+(`signalbench_link_records.c`, contract section 2):
 
-If BLE rejects a chunk, the reader keeps it and retries it with the same
-internal counter before reading new data. The counter is not sent over BLE;
-the three status bytes are refreshed on each send attempt. The FPGA keeps buffering meanwhile.
-BOOT switching remains removed. App commands use PR #3 SET_MODE (with one-byte compatibility writes) on UUID 0012; see
-[`BLE_CONTROL_PROTOCOL.md`](../../docs/BLE_CONTROL_PROTOCOL.md): a raw selector
-`00` through `04` is sent on MOSI in raw builds in a separate CS-low, eight-clock transaction.
-The command task shares the capture task's SPI mutex. The existing `5C` read/ACK
-block and all data framing are unchanged. FPGA gateware must decode that short
-transaction; older images ignore MOSI or do not implement selector commands.
-SPI success confirms transmission, not a mode change inside the FPGA.
-Before a valid selector is transmitted for the current BLE connection, captured
-values still stream with protocol and MCU error `FF`:
-`[battery] [FPGA errors] FF FF [length] [captured bytes...]`.
-Length counts the entire payload, including CAN/UART record TLVs; the MCU `FF` sentinel does not imply
-an empty payload. An additional five-byte heartbeat repeats once per second
-while unselected: `[battery] [FPGA errors] FF FF 00`. Nonempty packets require
-the normal negotiated MTU and BLE flow-control capacity.
+| Start | Len | End | Record | Notification (protocol) |
+|---|---|---|---|---|
+| `AA` | 20 | `55` | CAN | `40`-`44` groups (03) |
+| `C5` | 8 | `5A` | UART ch0-3 | `52 50 54 51 [53]` runs (04), `50` = live baud |
+| `E7` | 12 | `7E` | PROBE2 counter, probe_mode 0 | `31` (02) |
+| `1C` | 8 | `C1` | I2C event, probe_mode 3 | `14 [10] [11] 12 13` segments (00) |
+| `5B` | 10 | `B5` | SPI byte, probe_mode 2 | `23 20 21 22 [24]` segments (01) |
+| `D1` | 10 | `1D` | DIO-8 sample, probe_mode 1 | `30` (02) |
+
+`signalbench_rec_pipeline.c` holds the per-read path: parse into per-type queues,
+then encode in the order CAN, UART, DIO-8, counter, I2C, SPI, one protocol per
+notification, as many groups as the MTU allows (at most 244 bytes). I2C and SPI keep
+an open segment between reads (`signalbench_seg_encoder.c`); it is written at
+STOP/CS rise, rSTART, timeout, a dropped record, a full notification (with
+`cont_next`/`cont_prev`) or after 10 ms without a new record of that type. The pipeline
+is pure C and the host tests and the vector generator run the same code.
+
+Backpressure: the next SPI read - and with it the ack that lets the FPGA free these
+records - is issued only when BLE has accepted every queued record; a refused
+notification is retried unchanged (the I2C/SPI assembler state is committed only on
+acceptance). With no subscriber, records are decoded and discarded (`no_client`).
+
+The BLE send path in `main.c` applies battery/error status and stamps the global
+u16 `seq` (advanced only on `ESP_OK`, reset per connection). See
+[the notification format](../../docs/STATUS_TLV_PACKET_FORMAT.md).
+
+## Config block (protocol v3)
+
+`signalbench_fpga_cfg.c` keeps the configuration the ESP wants (`gen`, `probe_mode`,
+`spi_cfg`, four UART divisors) and what the FPGA confirmed. The SPI task sends the
+14-byte block `C3 gen probe_mode spi_cfg div0..3 (LE) crc16 (BE)` as its own CS
+transaction (`sb_fpga_spi_send_config`: TX only, from the DMA TX buffer, same mutex
+as the reads):
+
+- after every link (re)sync and on every change (SET_MODE, SET_BAUD, SET_SPI_CFG);
+- again every 100 ms until the echo in MISO bytes 3-4 equals `{gen, probe_mode}`;
+- after 10 unconfirmed tries FPGA error `08` is raised until the echo matches;
+- if a confirmed echo later changes (FPGA reset), it is resent at once.
+
+`gen` wraps 255 -> 1 (never 0: the FPGA reset value and the pre-v3 echo). Boot bauds
+come from `CONFIG_SIGNALBENCH_FPGA_UARTn_BAUD`; the FPGA reset defaults are
+9600/9600/9600/115200, probe_mode 0, spi_cfg 0.
 
 ## Diagnostics
 
-The console prints a stats line on the first read and every five seconds:
-
-```text
-FPGA link: 1000 kbps, samples=312500 dup=0 | frames ok=2480 bad sync/len/crc=0/0/0 | fpga_dropped=0 missing=0 unexplained=0 | ctrl_bad=0 ack_rej=0 resync=0 | reads=2480 spi_err=0 | BLE frames=0 ready=0 tx_fail=0 skipped=1395
-```
-
-| Field | Meaning |
-|---|---|
-| `kbps` | new payload over the last interval; ~1000 when keeping up with the fake sensor |
-| `samples`, `dup` | new samples received; resent ones skipped |
-| `bad sync/len/crc` | frames rejected and re-requested. `bad sync` climbing every read: wiring, wrong FPGA image, or FPGA not running. `bad crc`: signal integrity; try a lower clock |
-| `fpga_dropped` | samples the FPGA dropped because its buffer was full: the MCU fell behind |
-| `missing`, `unexplained` | counter check only. `unexplained` must stay 0; anything else is a real bug |
-| `ctrl_bad`, `ack_rej`, `resync` | FPGA saw a corrupt control block / an ack it could not accept / reader resynchronised (e.g. FPGA reflashed) |
-| `BLE frames`, `ready`, `tx_fail`, `skipped` | as before: accepted BLE frames, subscriber ready, rejected sends, chunks discarded with no subscriber |
+The console prints a `REC:` stats line every five seconds: per-type decoded/sent
+record counts (can, uart, dio, ctr, i2c, spi), `filtered` (SET_MODE filter),
+`no_client`, `overrun` (must stay 0), `mtu_small`, parser `resync`/`skipped`,
+`fpga_dropped`, link frame counters, SPI reads/errors, config `gen`/confirmed
+`mode`/`sent`/`err`, and BLE frames/tx failures.
 
 Select `CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX` or `..._RAW_BINARY`
 to dump each raw transfer. Frames are still processed so acks keep going out.
 `CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_MIRROR_RAW_HEX` keeps BLE and also
 prints raw reads. Hex dumps of 2 KB reads are slow and will cut throughput.
 
-## Testing 1 Mbps
+The raw-sample payload (spi_frame_stream's test counter forwarded as SPI values) and
+its counter check were removed with protocol v3; `test_fpga_link` still replays the
+counter-stream RTL vectors to verify the link layer.
 
-1. FPGA: `make build flash` in `spi_frame_stream/`. Green LED steady, blue
-   flickering, red dark once the MCU is reading.
-2. MCU: `idf.py build flash monitor` with the defaults (2 MHz, 2048-byte
-   reads, counter check on).
-3. Leave the phone **unsubscribed**, so BLE does not limit the rate. The
-   stats line should show about 1000 kbps, `fpga_dropped=0` and
-   `unexplained=0`.
-4. Optional stress: raise `CLOCK_HZ` to 3 MHz and watch `bad crc`; lower
-   `READ_BYTES` to 256 and check the rate still holds.
+## BLE notes
 
-## BLE notes (not changed in this branch)
-
-This branch only makes FPGA -> MCU lossless. Things found on the BLE side,
-left for later:
-
-- **BLE cannot carry 1 Mbps.** With a phone subscribed the reader stalls on
-  BLE, the FPGA buffer fills in about a second, and drops are counted. That
-  is expected until the items below are done; check `fpga_dropped`.
-- **Silent discard.** `sb_frame_send()` discards and returns true when the
-  output is not ready (no subscriber or MTU too small), so those chunks are
-  counted as `skipped` and are gone.
-- **What the ack covers.** The ack rides on the next read, and the next
-  read waits until every chunk was accepted by the output, so BLE congestion
-  already backs up into the FPGA buffer. Two gaps remain: the silent discard
-  above, and "accepted" means queued in the BLE stack, not received by the
-  phone. Closing both means waiting for subscriber-ready instead of
-  discarding, and using indications or an app-level ack if the phone side
-  must be guaranteed.
-- **Connection interval** is min 0x10 / max 0x20 (20–40 ms). Request 7.5 ms,
-  the 2M PHY and data length extension, then measure what the phone actually
-  grants.
-- **Chunk size.** The current format fits 238 sample bytes in a 243-byte packet,
-  preserving sample boundaries. See [the packet format](../../docs/STATUS_TLV_PACKET_FORMAT.md).
-- Reads are paced by the poll timer, not by BLE readiness. Once BLE can keep
-  up, pacing reads by BLE credit would be simpler.
+- **BLE cannot carry the probe rates.** Continuous 1 MHz SPI or a busy 115200 probe
+  UART exceeds the BLE notification rate; the reader then stalls on BLE, the FPGA
+  buffer fills, and drops are reported as Overflow (`03`) and FPGA error `10`.
+- **"Accepted" means queued in the BLE stack**, not received by the phone; the seq
+  number lets the receiver count notifications lost after that.
+- **Connection interval** is min 0x10 / max 0x20 (20-40 ms); data length extension
+  (251-byte LL payload) is requested on connect.
 
 ## Build And Test
 
-Run `idf.py build` in the project root. On a Linux host with GCC, run
-`make -C main/fpga_spi_live/tests test` for sanitizer-enabled tests:
+Build with the records overlay (protocol v3 supports only the records payload):
 
-- `test_spi_frame`: the five-byte-header BLE values packager, bounds, status overlay, and retry behavior.
-- `test_fpga_link`: CRC, control block, bad-frame rejection, resend overlap,
-  resync, 32-bit offset wrap, counter accounting, and a replay of
-  `tests/vectors/fpga_frames.txt`. That file holds real transfers from the
-  FPGA testbench (`make vectors` in `spi_frame_stream/`); the replay checks
-  that this parser's control blocks match the testbench's byte for byte.
-  Regenerate it whenever the FPGA protocol changes.
+```sh
+idf.py -B build_v3 -D IDF_TARGET=esp32h2 -D SDKCONFIG=$PWD/build_v3/sdkconfig \
+       -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.can-battery-test.defaults" build
+```
 
-Program both the FPGA image and the ESP32 firmware; building alone does not
-update either device.
+On a Linux host with GCC, `make -C main/fpga_spi_live/tests test` (ASan/UBSan):
 
-CAN/UART record builds preserve CAN ID/DLC/status/timestamp and UART channel/
-baud/timestamp/data/status TLVs inside the payload. SET_MODE selects which
-record types reach BLE; non-selected queues are consumed before encoding, and
-the BLE boundary repeats the filter before sending. In raw builds, selecting
-CAN cannot relabel SPI samples: only actual matching packets pass. Explicit
-ALL mode is supported in records builds; initial FF remains the no-protocol
-state. See the packet/control documents for exact wire tables and replies.
+- `test_fpga_link`: CRC, control block, bad-frame rejection, resend overlap, resync,
+  32-bit offset wrap, counter accounting, replay of `tests/vectors/fpga_frames.txt`.
+- `test_fpga_cfg`: config block bytes + CRC, divisor range, resend/echo/10-try error,
+  gen wrap, echo bytes in the link frame.
+- `test_link_records`: record decoders, start-byte demux and resync, every encoder
+  (golden bytes on the seven-byte header), I2C/SPI segments, the pipeline (order,
+  Overflow, refusal, filter, idle flush), the seq rule; replays
+  `tests/vectors/v3_records_esp.txt`, `validation/vectors/v3_records.txt` (FPGA
+  testbench, when present) and the older `frames_vectors_esp.txt` (when present).
+- `gen_v3_notifications --check`: regenerates `tests/vectors/v3_notifications.txt`
+  from `v3_records_esp.txt` through the pipeline and requires it to be unchanged.
+  `make vectors` rewrites it (`NOTIF_RECORDS=...` to use the FPGA testbench records);
+  copy the result to `validation/vectors/v3_notifications.txt`.
+  `tests/vectors/mk_v3_records_esp.py` regenerates `v3_records_esp.txt`.
+
+Program both the FPGA image and the ESP32 firmware; building alone does not update
+either device.

@@ -1,4 +1,8 @@
-# SignalBench BLE control protocol v1
+# SignalBench BLE control protocol (frame v1, protocol v3 command set)
+
+Protocol v3 changes (docs/PROTOCOL_V3_CONTRACT.md section 5): SET_MODE also sets the
+FPGA probe_mode, SET_BAUD is real, GET_BAUD returns the live baud, new opcode `08`
+SET_SPI_CFG, GET_STATUS reply grows from 11 to 13 bytes. The frame format is unchanged.
 
 This branch uses the command/reply protocol from
 [PR #3](https://github.com/Signal-Bench/Microcontroller/pull/3). There is one
@@ -27,7 +31,7 @@ Reply:   [opcode | 80] [request_id] [status] [reply data on success...]
 ```
 
 Request IDs are 1-255, chosen by the app. Writes have at most 20 bytes and replies
-at most 14, so both fit the default ATT MTU. Prepared writes, nonzero offsets,
+at most 16, so both fit the default ATT MTU. Prepared writes, nonzero offsets,
 zero-length writes and writes longer than 20 bytes are rejected at ATT. Ordinary
 writes are copied into an eight-entry queue without blocking the BLE callback.
 A successful ATT write response means queued, not executed. Queue exhaustion
@@ -52,14 +56,30 @@ wait for the matching reply before sending the next request or reusing its ID.
 | `01` | GET_INFO | none | Version, payload mode, capabilities, selected mode, stream enabled, UART channel count, firmware build ID LE16 (8 bytes) |
 | `02` | SET_MODE | protocol byte | none |
 | `03` | STREAM_ENABLE | `00` pause, `01` resume | none |
-| `04` | SET_BAUD | channel, baud LE32 | none; currently NOT_SUPPORTED |
-| `05` | GET_BAUD | channel 0-3 | baud LE32; records builds only |
-| `06` | GET_STATUS | none | Battery percent, voltage LE16, signed current LE16, power state, USB, charging, full, FPGA errors, MCU errors (11 bytes) |
+| `04` | SET_BAUD | channel 0-3, baud LE32 | none; OK once the FPGA echo confirms the new config, FAILED after 500 ms |
+| `05` | GET_BAUD | channel 0-3 | live configured baud LE32; records builds only |
+| `06` | GET_STATUS | none | Battery percent, voltage LE16, signed current LE16, power state, USB, charging, full, FPGA errors, MCU errors, cfg_gen, probe_mode_confirmed (13 bytes) |
 | `07` | POWER_OFF | confirmation `A5` | Outcome: `00` off on battery, `01` looks off on USB, `02` already looks off |
+| `08` | SET_SPI_CFG | cfg: bit0 CPHA, bit1 CPOL, bit2 LSB-first (other bits 0) | none; OK on echo confirm, FAILED after 500 ms; records builds only |
 
 GET_INFO capability bits: `01` SET_MODE, `02` STREAM_ENABLE, `04` runtime SET_BAUD,
-`08` POWER_OFF, `10` GET_STATUS, `20` GET_BAUD. Runtime SET_BAUD remains unavailable;
-GET_BAUD reports the FPGA's configured build-time baud. Unavailable voltage is
+`08` POWER_OFF, `10` GET_STATUS, `20` GET_BAUD, `40` SET_SPI_CFG. This firmware reports
+`7F`.
+
+SET_BAUD: BAD_ARGUMENT when the channel is not 0-3 or the divisor round(12 000 000 / baud)
+is outside 16..65535 (baud 184 ... about 774 000; 0 is invalid). The firmware writes the
+divisor into the config block (`0xC3`, contract section 3) and replies OK when the FPGA
+echoes that block's generation, FAILED after 500 ms without it (also when streaming is
+paused or the FPGA task is not running: the echo arrives only in stream reads). The live
+baud (GET_BAUD, UART TLV `50`) is the requested value of the last confirmed config;
+before the first confirmation it is the FPGA reset default 9600/9600/9600/115200.
+
+GET_STATUS bytes 11-12 (protocol v3): `cfg_gen` = generation of the config block the ESP
+currently wants applied (1-255, wraps 255 -> 1); `probe_mode_confirmed` = the probe_mode
+the FPGA echoed for that generation, `FF` while not confirmed. Receivers must accept both
+the 11-byte (older firmware) and 13-byte replies.
+
+Unavailable voltage is
 `FFFF`, current `7FFF`, battery percent `FF`. Power state is `00` running or `01`
 looks off. Firmware build ID is zero when not configured.
 
@@ -73,6 +93,13 @@ Pause persists across reconnects until resume or reboot.
 
 Protocol bytes: `00` I2C, `01` SPI, `02` DIO, `03` CAN, `04` UART.
 
+SET_MODE also selects the FPGA probe_mode of the eight probes: SPI -> 2, I2C -> 3,
+DIO -> 1 (DIO-8), UART -> 0 (probe UART on PROBE1 + PROBE2 edge counter); CAN and `FF`
+(all) leave it unchanged. CAN and the RS-232/RS-485 UARTs are always captured. The reply
+does not wait for the FPGA echo (GET_STATUS `probe_mode_confirmed` reports it); the
+firmware keeps resending the config block every 100 ms until the echo matches and raises
+FPGA error `08` after 10 unconfirmed tries.
+
 On boot and a new connection, no selection has been received. Capture packets
 keep protocol `FF` and MCU error `FF` ("no data type protocol received"), while
 retaining real length and payload bytes. A header-only default heartbeat also
@@ -84,23 +111,22 @@ without transmission, retry stalls, or fabricated loss reports. A failed command
 retains the previous mode. Filtering happens before the no-protocol header mask
 and before notification buffer checks. It never relabels SPI samples as CAN.
 
-In sniffer-records builds, CAN/UART/DIO are supported, and SET_MODE `FF` explicitly
-selects ALL. ALL emits each packet's actual protocol; it is distinct internally
-from the initial no-protocol state. I2C/SPI are NOT_SUPPORTED for that gateware.
-All sniffers keep running; the ESP forwarding filter selects what reaches BLE.
+This firmware is the sniffer-records build: all five protocols are supported and
+SET_MODE `FF` explicitly selects ALL. ALL emits each packet's actual protocol; it is
+distinct internally from the initial no-protocol state. The ESP forwarding filter
+selects what reaches BLE; the probe_mode selects what the probes decode.
 
-In live raw builds, SET_MODE sends the requested selector on MOSI, then filters
-BLE by the same selection. The current raw decoder produces SPI packets, so a
-CAN/UART selection can produce no data until the FPGA/input decoder actually
-supplies that protocol. It does not activate synthetic demo sources. MOSI success
-confirms transmission, not an FPGA mode acknowledgement. `FF` is BAD_ARGUMENT in
-raw builds. In non-live demo builds, SET_MODE selects the demo driver and applies
-the same BLE filter.
+The raw-payload and demo (synthetic stream) builds were removed with protocol v3. The
+pure dispatcher keeps its raw-build branch (`records_build = false`: SET_MODE selects a
+stream source, `FF` is BAD_ARGUMENT, GET_BAUD/SET_SPI_CFG NOT_SUPPORTED), covered by the
+host tests only.
 
-The MOSI selector is a separate mode-0, MSB-first, CS-low transaction of exactly
-eight clocks with one byte `00`-`04`. Capture reads still begin with `5C` and keep
-their existing control block/ACK/CRC. Older FPGA images ignore MOSI: matching FPGA
-selector support is still required for a real hardware capture-source switch.
+The probe_mode, SPI configuration and UART divisors travel in the 14-byte config block
+`C3 gen probe_mode spi_cfg div0..div3 crc16`, sent as its own CS transaction (contract
+section 3). It replaces the earlier unconfirmed one-byte MOSI selector. Capture reads
+still begin with `5C` and keep their control block/ACK/CRC; the FPGA echoes
+`{gen, probe_mode}` in MISO bytes 3-4 of every read frame. Pre-v3 gateware returns
+`00 00` there, so the config never confirms on it (FPGA error `08` after about 1 s).
 
 ## Compatibility and examples
 
@@ -111,8 +137,12 @@ use the protocol above, including compatibility requests:
 SET_MODE CAN, request 8:  write 02 08 03  -> reply 82 08 00
 Legacy CAN selector:     write 03        -> reply 82 00 00
 Pause, request 9:        write 03 09 00  -> reply 83 09 00
-GET_STATUS, request 10:  write 06 0A     -> reply 86 0A 00 <11 bytes>
+GET_STATUS, request 10:  write 06 0A     -> reply 86 0A 00 <13 bytes>
 GET_BAUD ch2, req 11:    write 05 0B 02  -> reply 85 0B 00 <baud LE32>
+SET_BAUD ch0 115200:     write 04 0C 00 00 C2 01 00 -> reply 84 0C 00 (after the echo)
+SET_BAUD ch0 1000000:    write 04 0D 00 40 42 0F 00 -> reply 84 0D 03 (divisor 12)
+SET_SPI_CFG mode 3:      write 08 0E 03  -> reply 88 0E 00 (after the echo)
+SET_MODE I2C:            write 02 0F 00  -> reply 82 0F 00 (probe_mode 3 requested)
 ```
 
 The reply is empty before the first command. The latest result remains readable

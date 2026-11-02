@@ -2,24 +2,41 @@
 
 This document is the byte-level decoding reference for the app side.
 
-**Current firmware keeps the five-byte header with one length byte:**
-`[battery] [FPGA errors] [MCU errors] [protocol] [payload length] [payload...]`.
-Byte 4 counts all payload bytes, including CAN/UART record tags and metadata.
-CAN keeps ID, DLC, data, status and timestamp groups; UART keeps channel, baud,
-timestamp, data and optional status groups. Other adapters keep captured values.
-See [STATUS_TLV_PACKET_FORMAT.md](docs/STATUS_TLV_PACKET_FORMAT.md) for the current
-layout, record tables, examples and sizes. No extra Transport Type TLV is sent.
+**Current firmware: SignalBench protocol v3** ([contract](docs/PROTOCOL_V3_CONTRACT.md),
+details in [STATUS_TLV_PACKET_FORMAT.md](docs/STATUS_TLV_PACKET_FORMAT.md)). Every
+notification has a seven-byte header, then TLVs:
 
-Before selection, protocol and MCU error remain `FF` while length/payload can be
-nonempty. MCU `FF` means "no data type protocol received". A header-only heartbeat
-also repeats once per second. Successful SET_MODE filters actual source packets;
-only the selected protocol reaches BLE. Commands and one-byte compatibility
-selectors share UUID 0012 and PR #3's command/reply protocol. See
-[BLE_CONTROL_PROTOCOL.md](docs/BLE_CONTROL_PROTOCOL.md).
+`[seq lo] [seq hi] [battery %] [FPGA err] [MCU err] [protocol] [len] | TLVs (len bytes)`
 
-The visualizer supports current CAN/UART metadata, raw values and archived v1/v2
-captures. CAN/UART payload tags in the historical tables below still describe the
-record groups, while their old outer headers are archive-only.
+- `seq`: one u16 LE counter for every notification (all protocols and the heartbeat),
+  advanced only when the BLE stack accepted the previous notification, reset to 0 on
+  each connection. Gap = `(seq - last - 1) & 0xFFFF`; 1..0x7FFF = lost notifications.
+- `protocol`: `00` I2C, `01` SPI, `02` DIO, `03` CAN, `04` UART, `FF` none. One protocol
+  per notification. `len` = notification length - 7; total <= 244 bytes.
+- TLVs are `type, length, value`; skip unknown types, reject TLV overrun or a wrong `len`.
+- `03 02 <u16>` Overflow (records lost before framing), first TLV, any protocol.
+- CAN `40`-`44` and UART `52 50 54 51 [53]` groups as in sections 7/8 below (UART `50`
+  is now the live configured baud). New: I2C segments `14 [10] [11] 12 13` (address,
+  data, ACK bitmap, status with start/rstart/stop/timeout/cont/dropped/partial), SPI
+  segments `23 20 21 22 [24]` (MOSI/MISO per CS assertion, mode bits, nbits of a
+  partial last byte), DIO-8 samples `30 07`, mode-0 PROBE2 counter `31 0A`.
+- Error bytes: FPGA `01` sync `02` length `04` CRC `08` control/config unconfirmed
+  `10` dropped `20` link other `40` capture `80` unknown; MCU `01` SPI `02` records
+  `04` dropped `08` BLE `10` gauge `20` board `40` frame loss, whole-byte `FF` = no
+  protocol selected.
+
+Before selection, protocol and MCU error are `FF` (captured data is still forwarded) and
+a header-only heartbeat (`len` 0) repeats about once per second. Successful SET_MODE
+filters what reaches BLE and also selects the FPGA probe_mode (SPI, I2C, DIO-8 or
+UART-probe); SET_BAUD and SET_SPI_CFG change the FPGA config at run time. See
+[BLE_CONTROL_PROTOCOL.md](docs/BLE_CONTROL_PROTOCOL.md). Golden vectors:
+`main/fpga_spi_live/tests/vectors/v3_notifications.txt`.
+
+The five-byte header (no seq) of the previous firmware, and the SB v1/v2 formats
+described below, are archive-only. The CAN/UART payload tags in the historical tables
+still describe the record groups. **The historical I2C/SPI/DIO tables (sections 4-6)
+reuse type codes `10`-`14`, `20`-`24`, `30`-`32` with different meanings: decode v3
+notifications only from STATUS_TLV_PACKET_FORMAT.md.**
 
 The header tables and wire examples below describe **version 1 captures**.
 They are retained for replay and compatibility. A version 1 frame has:
