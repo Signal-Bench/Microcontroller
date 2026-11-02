@@ -1,5 +1,6 @@
-// Run the production BLE handlers/worker and SPI sender with deterministic
-// FreeRTOS/driver substitutes. Hardware timing and radio delivery need a board.
+// Run the production BLE handlers/worker and the protocol v3 config-block SPI sender
+// with deterministic FreeRTOS/driver substitutes. Hardware timing and radio delivery
+// need a board.
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,6 +10,8 @@
 #include "../signalbench_ble_control.c"
 #include "../signalbench_ble_control_proto.c"
 #include "../fpga_spi_live/signalbench_fpga_spi_control.c"
+#include "../fpga_spi_live/signalbench_fpga_cfg.c"
+#include "../fpga_spi_live/signalbench_fpga_link.c"
 #include "../signalbench_wire_format.h"
 
 typedef struct { size_t count, capacity, size; uint8_t items[8][32]; } mock_queue_t;
@@ -29,6 +32,8 @@ static void (*delay_hook)(void);
 static int device_token, mutex_token;
 static unsigned idle_calls;
 static uint8_t idle_packet[SB_WIRE_HEADER_LEN];
+static uint8_t dma_buf[16];           // stands in for the SPI task's DMA TX buffer
+static uint8_t cfg_gen_next = 1;
 #define DEVICE ((void *)&device_token)
 #define MUTEX ((void *)&mutex_token)
 
@@ -125,13 +130,22 @@ esp_err_t esp_ble_gatts_send_response(esp_gatt_if_t gatts_if, uint16_t conn_id,
 }
 bool sb_bus_type_is_valid(sb_bus_type_t type) { return type >= SB_BUS_I2C && type < SB_BUS_COUNT; }
 
+// Selecting a source sends one protocol v3 config block (0xC3) carrying the probe_mode
+// for that transport: its own CS transaction, TX only, through the shared mutex.
 static sb_ctl_status_t select_mode(void *ctx, uint8_t type)
 {
     (void)ctx;
     ++select_calls;
-    const esp_err_t err = sb_fpga_spi_send_mode(DEVICE, MUTEX, (sb_bus_type_t)type);
+    sb_fpga_cfg_t cfg = {.gen = cfg_gen_next, .div = {1250, 1250, 1250, 104}};
+    (void)sb_fpga_cfg_probe_mode_for_transport(type, &cfg.probe_mode);
+    uint8_t block[SB_CFG_BLOCK_LEN];
+    assert(sb_fpga_cfg_encode(block, &cfg) == SB_CFG_BLOCK_LEN);
+    const esp_err_t err = sb_fpga_spi_send_config(DEVICE, MUTEX, dma_buf, block);
+    if (err == ESP_OK) cfg_gen_next = (uint8_t)(cfg_gen_next + 1u);
     return err == ESP_OK ? SB_CTL_ST_OK : err == ESP_ERR_NOT_SUPPORTED ? SB_CTL_ST_NOT_SUPPORTED : SB_CTL_ST_FAILED;
 }
+static sb_ctl_status_t set_probe_mode(void *ctx, uint8_t transport) { (void)ctx; (void)transport; return SB_CTL_ST_OK; }
+static sb_ctl_status_t set_spi_cfg(void *ctx, uint8_t cfg) { (void)ctx; (void)cfg; return SB_CTL_ST_OK; }
 static bool get_enabled(void *ctx) { (void)ctx; return stream_enabled; }
 static void set_enabled(void *ctx, bool enabled) { (void)ctx; stream_enabled = enabled; }
 static sb_ctl_status_t set_baud(void *ctx, uint8_t channel, uint32_t baud)
@@ -144,14 +158,14 @@ static sb_ctl_status_t poweroff_check(void *ctx, sb_ctl_poweroff_outcome_t *outc
 static void poweroff(uint8_t outcome) { assert(outcome == SB_CTL_POWEROFF_LOOKS_OFF); ++poweroff_calls; }
 static const sb_ctl_platform_t platform = {
     .select_source = select_mode, .get_stream_enabled = get_enabled, .set_stream_enabled = set_enabled,
-    .set_uart_baud = set_baud, .get_uart_baud = get_baud, .get_board_status = board_status,
-    .power_off_check = poweroff_check,
+    .set_probe_mode = set_probe_mode, .set_uart_baud = set_baud, .get_uart_baud = get_baud,
+    .set_spi_cfg = set_spi_cfg, .get_board_status = board_status, .power_off_check = poweroff_check,
 };
 static void send_idle(void)
 {
     ++idle_calls;
     assert(sb_wire_write_header(idle_packet, sizeof(idle_packet),
-                                (uint8_t)sb_ble_control_get_protocol(), 0, 0));
+                                (uint8_t)sb_ble_control_get_protocol(), 0));
     const sb_wire_status_t status = {.battery_pct = 57, .fpga_errors = 0x80,
                                      .mcu_errors = SB_MCU_ERROR_GAUGE};
     assert(sb_wire_apply_status(idle_packet, sizeof(idle_packet), &status));
@@ -215,7 +229,9 @@ static void test_initialization(void)
     connect_client();
     assert(sb_ble_control_get_protocol() == SB_BUS_NONE);
     control_poll();
-    const uint8_t golden_idle[] = {0x39, 0x80, 0xFF, 0xFF, 0x00};
+    // Seven-byte v3 header: seq 0 (stamped later by the send path), 57 %, FPGA 80,
+    // MCU FF (no protocol), protocol FF, len 0.
+    const uint8_t golden_idle[] = {0x00, 0x00, 0x39, 0x80, 0xFF, 0xFF, 0x00};
     assert(idle_calls == 1 && memcmp(idle_packet, golden_idle, sizeof(golden_idle)) == 0);
     read_value(13, 0);
     assert(last_response.attr_value.len == 0 && !sb_ble_control_has_protocol());
@@ -232,9 +248,15 @@ static void test_modes_and_copy(void)
         assert(response_status == ESP_GATT_OK && select_calls == before);
         value = 0xFF; // The BLE stack reuses its buffer immediately after callback.
         process_next();
-        assert(select_calls == before + 1 && last_transfer.flags == SPI_TRANS_USE_TXDATA &&
-               last_transfer.length == 8 && last_transfer.rxlength == 0 &&
-               last_transfer.rx_buffer == NULL && last_transfer.tx_data[0] == golden_modes[i] && !locked);
+        // 14-byte 0xC3 block, TX only, from the DMA buffer; probe_mode per contract 5.
+        static const uint8_t probe_of[5] = {3, 2, 1, 0, 0};   // I2C, SPI, DIO, CAN (unchanged), UART
+        assert(select_calls == before + 1 && last_transfer.flags == SPI_TRANS_DMA_BUFFER_ALIGN_MANUAL &&
+               last_transfer.length == 14u * 8u && last_transfer.rxlength == 0 &&
+               last_transfer.rx_buffer == NULL && last_transfer.tx_buffer == dma_buf &&
+               dma_buf[0] == 0xC3 && dma_buf[1] == (uint8_t)(cfg_gen_next - 1u) &&
+               dma_buf[2] == probe_of[golden_modes[i]] && !locked);
+        const uint16_t crc = sb_fpga_link_crc16(dma_buf, 12);
+        assert(dma_buf[12] == (uint8_t)(crc >> 8) && dma_buf[13] == (uint8_t)crc);
         assert(last_notification_len == 3 && last_notification[0] == 0x82 && last_notification[1] == 0 && last_notification[2] == SB_CTL_ST_OK);
         assert(sb_ble_control_get_protocol() == (sb_bus_type_t)golden_modes[i]);
         const unsigned previous_idle = idle_calls;
@@ -322,9 +344,13 @@ static void test_results_and_retry(void)
 static void test_spi_guards(void)
 {
     const unsigned before = spi_calls;
-    assert(sb_fpga_spi_send_mode(DEVICE, MUTEX, (sb_bus_type_t)0xFF) == ESP_ERR_INVALID_ARG);
-    assert(sb_fpga_spi_send_mode(NULL, MUTEX, SB_BUS_CAN) == ESP_ERR_INVALID_STATE);
-    assert(sb_fpga_spi_send_mode(DEVICE, NULL, SB_BUS_CAN) == ESP_ERR_INVALID_STATE);
+    uint8_t block[SB_CFG_BLOCK_LEN] = {0xC3};
+    uint8_t bad[SB_CFG_BLOCK_LEN] = {0x5C};
+    assert(sb_fpga_spi_send_config(DEVICE, MUTEX, dma_buf, NULL) == ESP_ERR_INVALID_ARG);
+    assert(sb_fpga_spi_send_config(DEVICE, MUTEX, dma_buf, bad) == ESP_ERR_INVALID_ARG);
+    assert(sb_fpga_spi_send_config(NULL, MUTEX, dma_buf, block) == ESP_ERR_INVALID_STATE);
+    assert(sb_fpga_spi_send_config(DEVICE, NULL, dma_buf, block) == ESP_ERR_INVALID_STATE);
+    assert(sb_fpga_spi_send_config(DEVICE, MUTEX, NULL, block) == ESP_ERR_INVALID_STATE);
     assert(spi_calls == before && !locked);
 }
 static void test_unselected_failures_and_payload(void)
@@ -345,13 +371,13 @@ static void test_unselected_failures_and_payload(void)
     write_event(&p); process_next();
     assert(sb_ble_control_get_protocol() == SB_BUS_CAN);
 
-    uint8_t with_payload[7] = {0x39, 0x00, 0xFF, 0xFF, 0x02, 0x22, 0x00};
+    uint8_t with_payload[9] = {0xAA, 0xBB, 0x39, 0x00, 0xFF, 0xFF, 0x02, 0x22, 0x00};
     const sb_wire_status_t status = {.battery_pct = 57};
-    assert(sb_wire_write_header(with_payload, sizeof(with_payload), SB_BUS_NONE, 0, 0));
+    assert(sb_wire_write_header(with_payload, sizeof(with_payload), SB_BUS_NONE, 0));
     assert(sb_wire_apply_status(with_payload, sizeof(with_payload), &status));
-    const uint8_t golden_payload[] = {0x39, 0x00, 0xFF, 0xFF, 0x02, 0x22, 0x00};
+    const uint8_t golden_payload[] = {0x00, 0x00, 0x39, 0x00, 0xFF, 0xFF, 0x02, 0x22, 0x00};
     assert(memcmp(with_payload, golden_payload, sizeof(golden_payload)) == 0);
-    with_payload[4]++;
+    with_payload[SB_WIRE_LENGTH_OFFSET]++;
     assert(!sb_wire_apply_status(with_payload, sizeof(with_payload), &status));
     disconnect_client();
     assert(sb_ble_control_get_protocol() == SB_BUS_NONE);
@@ -366,8 +392,8 @@ static void test_framed_commands_and_filter(void)
     write_event(&p); process_next();
     const uint8_t reply[] = {0x82, 17, 0};
     assert(last_notification_len == sizeof(reply) && memcmp(last_notification, reply, sizeof(reply)) == 0);
-    const uint8_t can[] = {57,0,0,3,2,0,0};
-    const uint8_t uart[] = {57,0,0,4,2,0,0};
+    const uint8_t can[] = {0,0,57,0,0,3,2,0,0};
+    const uint8_t uart[] = {1,0,57,0,0,4,2,0,0};
     assert(sb_ble_control_forward_allowed(can, sizeof(can)));
     assert(!sb_ble_control_forward_allowed(uart, sizeof(uart)));
     assert(sb_ble_control_transport_forwarded(3) && !sb_ble_control_transport_forwarded(2));
@@ -403,7 +429,7 @@ static void test_framed_commands_and_filter(void)
 int main(void)
 {
     test_initialization(); puts("PASS initialization and allocation failures");
-    test_modes_and_copy(); puts("PASS all five selectors, copied writes, one command channel, compatibility SET_MODE, exact MOSI transaction");
+    test_modes_and_copy(); puts("PASS all five selectors, copied writes, one command channel, compatibility SET_MODE, exact 0xC3 config transaction");
     test_invalid_writes(); puts("PASS invalid payloads, offsets, prepared writes, CCCD, connection checks");
     test_queue_and_sessions(); puts("PASS queue backpressure and stale-session cancellation");
     test_results_and_retry(); puts("PASS results, retry, timeout, disconnect, mutex and SPI failure handling");

@@ -41,6 +41,7 @@ BaseType_t xSemaphoreGive(SemaphoreHandle_t mutex);
 
 typedef void *spi_device_handle_t;
 #define SPI_TRANS_USE_TXDATA 4u
+#define SPI_TRANS_DMA_BUFFER_ALIGN_MANUAL (1u << 12)
 typedef struct {
     uint32_t flags;
     size_t length;
