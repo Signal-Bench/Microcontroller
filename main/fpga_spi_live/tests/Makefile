@@ -14,7 +14,7 @@ HDRS = $(wildcard ../*.h) ../../signalbench_wire_format.h ../../signalbench_ble_
 
 TESTS = $(B)/test_fpga_link $(B)/test_link_records $(B)/test_v5_engine $(B)/test_battery_frame $(B)/test_spi_frame
 
-.PHONY: test vectors clean
+.PHONY: test vectors fpga-replay clean
 test: $(TESTS)
 	@set -e; for t in $(TESTS); do $$t; done
 
@@ -44,6 +44,14 @@ $(B)/test_spi_frame: test_spi_frame.c ../signalbench_fpga_spi_frame.c ../../sign
 vectors: $(B)/gen_v5_vectors
 	mkdir -p $(VECTORS_DIR)
 	$(B)/gen_v5_vectors $(VECTORS_DIR)
+
+$(B)/replay_fpga_vectors: replay_fpga_vectors.c $(LINK_SRC) $(REC_SRC) $(HDRS) | $(B)
+	$(CC) $(CFLAGS) -I.. -I../.. replay_fpga_vectors.c $(LINK_SRC) $(REC_SRC) -o $@
+
+# BLE notifications from the FPGA link transfers (v5-vectors/fpga/*.txt).
+fpga-replay: $(B)/replay_fpga_vectors
+	mkdir -p $(VECTORS_DIR)
+	$(B)/replay_fpga_vectors $(HOME)/Documents/capstone/v5-vectors/fpga $(VECTORS_DIR)
 
 clean:
 	rm -rf $(B)
