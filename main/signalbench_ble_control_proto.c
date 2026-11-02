@@ -1,12 +1,12 @@
 /*
- * signalbench_ble_control_proto.c - BLE control channel v1: parse, dispatch, encode.
+ * signalbench_ble_control_proto.c - BLE control channel v2 (V5): parse, dispatch, encode.
  *
  * Spec of record: docs/BLE_CONTROL_PROTOCOL.md. Pure C, no ESP-IDF includes, no
  * dynamic memory, no recursion. Host test: main/ble_control_tests/.
  *
  * Validation order for a write of 2+ bytes (first failure wins):
  *   1. opcode known                      else UNKNOWN_COMMAND
- *   2. length == 2 + args(opcode)        else BAD_LENGTH
+ *   2. length == 2 + args(opcode)        else BAD_LENGTH (SET_TRIGGER: 3..7)
  *   3. request_id != 0 (reserved)        else BAD_ARGUMENT
  *   4. argument ranges                   else BAD_ARGUMENT
  *   5. build-specific support            else NOT_SUPPORTED (in sb_ctl_dispatch)
@@ -24,8 +24,9 @@
 
 _Static_assert(SB_CTL_MAX_REPLY_LEN <= SB_CTL_MAX_WRITE_LEN,
                "a reply must fit one notification at the default 23-byte MTU");
-_Static_assert(SB_CTL_MAX_REPLY_LEN == SB_CTL_REPLY_HDR_LEN + SB_CTL_STATUS_LEN,
-               "GET_STATUS is the largest reply");
+#define SB_CTL_CAPSTAT_LEN 12u   /* GET_CAPTURE_STATUS: STATUS, REC_BYTES, ERR_CNT (LE32 each) */
+_Static_assert(SB_CTL_MAX_REPLY_LEN == SB_CTL_REPLY_HDR_LEN + SB_CTL_CAPSTAT_LEN,
+               "GET_CAPTURE_STATUS is the largest reply");
 
 /* Argument byte count for a known opcode; -1 for an unknown one. */
 static int arg_len(uint8_t opcode)
@@ -38,6 +39,13 @@ static int arg_len(uint8_t opcode)
     case SB_CTL_OP_GET_BAUD:      return 1;
     case SB_CTL_OP_GET_STATUS:    return 0;
     case SB_CTL_OP_POWER_OFF:     return 1;
+    case SB_CTL_OP_SET_SETTING:   return 5;
+    case SB_CTL_OP_GET_SETTING:   return 1;
+    case SB_CTL_OP_SET_TRIGGER:   return 1;   /* minimum: TRIG_LEN byte, then 0-4 TRIG bytes */
+    case SB_CTL_OP_ARM_RECORD:    return 0;
+    case SB_CTL_OP_STOP:          return 0;
+    case SB_CTL_OP_GET_CAPTURE_STATUS: return 0;
+    case SB_CTL_OP_DOWNLOAD:      return 0;
     default:                      return -1;
     }
 }
@@ -92,7 +100,9 @@ sb_ctl_parse_result_t sb_ctl_parse(const uint8_t *buf, size_t len, sb_ctl_cmd_t 
         *err_status = SB_CTL_ST_UNKNOWN_COMMAND;
         return SB_CTL_PARSE_ERROR;
     }
-    if ((len > SB_CTL_MAX_WRITE_LEN) || (len != (SB_CTL_HDR_LEN + (size_t)nargs))) {
+    const size_t extra = (opcode == SB_CTL_OP_SET_TRIGGER) ? SB_CTL_TRIGGER_MAX_BYTES : 0u;
+    if ((len > SB_CTL_MAX_WRITE_LEN) || (len < (SB_CTL_HDR_LEN + (size_t)nargs)) ||
+        (len > (SB_CTL_HDR_LEN + (size_t)nargs + extra))) {
         *err_status = SB_CTL_ST_BAD_LENGTH;
         return SB_CTL_PARSE_ERROR;
     }
@@ -138,6 +148,22 @@ sb_ctl_parse_result_t sb_ctl_parse(const uint8_t *buf, size_t len, sb_ctl_cmd_t 
             return SB_CTL_PARSE_ERROR;
         }
         break;
+    case SB_CTL_OP_SET_SETTING:
+        cmd->setting = a[0];
+        cmd->value = rd_u32le(&a[1]);
+        break;
+    case SB_CTL_OP_GET_SETTING:
+        cmd->setting = a[0];
+        break;
+    case SB_CTL_OP_SET_TRIGGER: {
+        const size_t n = len - SB_CTL_HDR_LEN - 1u;   /* TRIG bytes, first on the wire = lowest */
+        cmd->trig_len = a[0];
+        cmd->trig = 0u;
+        for (size_t i = 0u; i < n; i++) {
+            cmd->trig |= (uint32_t)a[1u + i] << (8u * i);
+        }
+        break;
+    }
     case SB_CTL_OP_GET_INFO:   /* no arguments */
     case SB_CTL_OP_GET_STATUS: /* no arguments */
     default:
@@ -217,21 +243,24 @@ sb_ctl_poweroff_outcome_t sb_ctl_poweroff_outcome(bool looks_off, bool usb_known
     return usb_known_present ? SB_CTL_POWEROFF_LOOKS_OFF : SB_CTL_POWEROFF_OFF_NOW;
 }
 
-bool sb_ctl_filter_pass(uint8_t filter, const uint8_t *frame, size_t len)
+bool sb_ctl_is_fpga_op(uint8_t opcode)
 {
-    if (frame == NULL || len < SB_WIRE_HEADER_LEN || len > SB_WIRE_MAX_FRAME_LEN ||
-        frame[SB_WIRE_LENGTH_OFFSET] != len - SB_WIRE_HEADER_LEN) {
+    switch (opcode) {
+    case SB_CTL_OP_SET_MODE:
+    case SB_CTL_OP_STREAM_ENABLE:
+    case SB_CTL_OP_SET_BAUD:
+    case SB_CTL_OP_GET_BAUD:
+    case SB_CTL_OP_SET_SETTING:
+    case SB_CTL_OP_GET_SETTING:
+    case SB_CTL_OP_SET_TRIGGER:
+    case SB_CTL_OP_ARM_RECORD:
+    case SB_CTL_OP_STOP:
+    case SB_CTL_OP_GET_CAPTURE_STATUS:
+    case SB_CTL_OP_DOWNLOAD:
+        return true;
+    default:
         return false;
     }
-    return sb_ctl_transport_forwarded(filter, frame[SB_WIRE_PROTOCOL_OFFSET]);
-}
-
-bool sb_ctl_transport_forwarded(uint8_t filter, uint8_t transport)
-{
-    if ((filter == SB_CTL_TRANSPORT_ALL) || (transport >= SB_CTL_TRANSPORT_COUNT)) {
-        return true;   /* everything, or not a data transport (e.g. System 0x10) */
-    }
-    return transport == filter;
 }
 
 static bool platform_complete(const sb_ctl_platform_t *p)
@@ -243,18 +272,9 @@ static bool platform_complete(const sb_ctl_platform_t *p)
            (p->get_board_status != NULL) && (p->power_off_check != NULL);
 }
 
-/* SET_MODE, by build (spec section 4 "SET_MODE meaning, by build"). */
+/* SET_MODE in a build without the FPGA (simulated sources): select the source. */
 static sb_ctl_status_t do_set_mode(const sb_ctl_platform_t *p, uint8_t transport)
 {
-    if (p->records_build) {
-        /* All sniffers always run on the FPGA: SET_MODE only filters what BLE forwards.
-         * Never switch the stream source here - that would stop the live FPGA reader. */
-        if ((transport == SB_CTL_TRANSPORT_I2C) || (transport == SB_CTL_TRANSPORT_SPI)) {
-            return SB_CTL_ST_NOT_SUPPORTED;   /* no such sniffer in this gateware */
-        }
-        p->set_filter(p->ctx, transport);
-        return SB_CTL_ST_OK;
-    }
     if (transport == SB_CTL_TRANSPORT_ALL) {
         return SB_CTL_ST_BAD_ARGUMENT;        /* only one source runs at a time */
     }
@@ -289,6 +309,22 @@ size_t sb_ctl_dispatch(const uint8_t *buf, size_t len, const sb_ctl_platform_t *
         return sb_ctl_encode_reply(out, out_cap, opcode, request_id, SB_CTL_ST_FAILED, NULL, 0u);
     }
 
+    /* V5 build: every FPGA command goes through the register controller. */
+    if (plat->records_build && sb_ctl_is_fpga_op(cmd.opcode)) {
+        if (plat->fpga_cmd == NULL) {
+            st = SB_CTL_ST_FAILED;
+        } else {
+            st = plat->fpga_cmd(plat->ctx, &cmd, data, &data_len);
+            if (st == SB_CTL_ST_OK && cmd.opcode == SB_CTL_OP_SET_MODE) {
+                plat->set_filter(plat->ctx, cmd.transport);
+            }
+            if (st != SB_CTL_ST_OK) {
+                data_len = 0u;
+            }
+        }
+        return sb_ctl_encode_reply(out, out_cap, cmd.opcode, cmd.request_id, st, data, data_len);
+    }
+
     switch (cmd.opcode) {
     case SB_CTL_OP_GET_INFO: {
         sb_ctl_info_t info = {
@@ -298,14 +334,14 @@ size_t sb_ctl_dispatch(const uint8_t *buf, size_t len, const sb_ctl_platform_t *
             .mode = plat->records_build ? plat->get_filter(plat->ctx)
                                         : plat->get_active_source(plat->ctx),
             .stream_enabled = plat->get_stream_enabled(plat->ctx) ? 1u : 0u,
-            .uart_channels = plat->records_build ? (uint8_t)SB_CTL_UART_CHANNELS : 0u,
+            .uart_channels = plat->records_build ? (uint8_t)SB_CTL_UART_LINES : 0u,
             .fw_build_id = plat->fw_build_id,
         };
         if (plat->baud_runtime_supported) {
             info.capabilities |= SB_CTL_CAP_SET_BAUD;
         }
         if (plat->records_build) {
-            info.capabilities |= SB_CTL_CAP_GET_BAUD;
+            info.capabilities |= (uint8_t)(SB_CTL_CAP_GET_BAUD | SB_CTL_CAP_V5_CAPTURE);
         }
         data_len = sb_ctl_encode_info(data, &info);
         st = SB_CTL_ST_OK;
@@ -322,12 +358,7 @@ size_t sb_ctl_dispatch(const uint8_t *buf, size_t len, const sb_ctl_platform_t *
         st = plat->set_uart_baud(plat->ctx, cmd.channel, cmd.baud);
         break;
     case SB_CTL_OP_GET_BAUD:
-        if (!plat->records_build) {
-            st = SB_CTL_ST_NOT_SUPPORTED;     /* no UART sniffer in the raw build */
-            break;
-        }
-        data_len = sb_ctl_encode_u32(data, plat->get_uart_baud(plat->ctx, cmd.channel));
-        st = SB_CTL_ST_OK;
+        st = SB_CTL_ST_NOT_SUPPORTED;     /* no UART sniffer without the FPGA */
         break;
     case SB_CTL_OP_GET_STATUS: {
         sb_ctl_board_status_t bs;
@@ -349,6 +380,15 @@ size_t sb_ctl_dispatch(const uint8_t *buf, size_t len, const sb_ctl_platform_t *
         }
         break;
     }
+    case SB_CTL_OP_SET_SETTING:
+    case SB_CTL_OP_GET_SETTING:
+    case SB_CTL_OP_SET_TRIGGER:
+    case SB_CTL_OP_ARM_RECORD:
+    case SB_CTL_OP_STOP:
+    case SB_CTL_OP_GET_CAPTURE_STATUS:
+    case SB_CTL_OP_DOWNLOAD:
+        st = SB_CTL_ST_NOT_SUPPORTED;     /* FPGA capture commands need the V5 FPGA build */
+        break;
     default:
         st = SB_CTL_ST_UNKNOWN_COMMAND;       /* unreachable: parse rejects unknown opcodes */
         break;

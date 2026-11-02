@@ -76,11 +76,13 @@ static void uart_stream_task(void *arg)
 
         sb_frame_init(&frame, SB_BUS_UART);
         sb_uart_record_t records[sizeof(payload)] = {0};
-        for (int i = 0; i < payload_len; i++) records[i].data = (uint8_t)payload[i];
-        const uint32_t bauds[SB_UART_CHANNELS] = {SB_UART_BAUD_RATE};
+        for (int i = 0; i < payload_len; i++) {
+            records[i].data = (uint8_t)payload[i];
+            records[i].timestamp = (uint32_t)i * 100u;   // back to back: one RX run
+        }
         size_t packed;
-        const size_t len = sb_uart_encode_frame(frame.buf, sizeof(frame.buf), 0, bauds,
-                                                records, (size_t)payload_len, 0, &packed);
+        const size_t len = sb_uart_encode_frame(frame.buf, sizeof(frame.buf), SB_UART_BAUD_RATE,
+                                                records, (size_t)payload_len, 0, false, &packed);
         if (len && sb_frame_output_ready(&s_output) && s_output.tx(frame.buf, len)) s_frames_sent++;
 
         s_frame_counter++;

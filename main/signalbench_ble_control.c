@@ -61,29 +61,26 @@ bool sb_ble_control_reply_pending(void)
     return atomic_load_explicit(&s_reply_pending, memory_order_relaxed);
 }
 
+// V5 FPGA build (records_build): the protocol is the one the app asked the
+// FPGA register controller for (platform get_filter). It is kept across BLE
+// reconnects, because the FPGA keeps capturing with it. Simulated-source build:
+// the protocol selected in this BLE session.
 sb_bus_type_t sb_ble_control_get_protocol(void)
 {
+    if (s_platform.records_build) {
+        return (sb_bus_type_t)s_platform.get_filter(s_platform.ctx);
+    }
     const control_state_t state = control_snapshot();
     return state.connected ? state.protocol : SB_BUS_NONE;
 }
 
 bool sb_ble_control_has_protocol(void)
 {
+    if (s_platform.records_build) {
+        return s_platform.get_filter(s_platform.ctx) != SB_BUS_NONE;
+    }
     const control_state_t state = control_snapshot();
     return state.connected && state.protocol_received;
-}
-
-bool sb_ble_control_transport_forwarded(uint8_t transport)
-{
-    const control_state_t state = control_snapshot();
-    return !state.protocol_received || sb_ctl_transport_forwarded((uint8_t)state.protocol, transport);
-}
-
-bool sb_ble_control_forward_allowed(const uint8_t *frame, size_t len)
-{
-    const control_state_t state = control_snapshot();
-    return sb_ctl_filter_pass(state.protocol_received ? (uint8_t)state.protocol : SB_CTL_TRANSPORT_ALL,
-                               frame, len);
 }
 
 static uint8_t control_get_filter(void *ctx)
@@ -149,7 +146,8 @@ static void control_execute(const control_command_t *command)
     const size_t len = sb_ctl_dispatch(command->data, command->len, &platform,
                                        result, sizeof(result), &post);
     if (len == 0) return;
-    if (result[0] == (SB_CTL_OP_SET_MODE | SB_CTL_REPLY_FLAG) && result[2] == SB_CTL_ST_OK) {
+    if (!s_platform.records_build &&
+        result[0] == (SB_CTL_OP_SET_MODE | SB_CTL_REPLY_FLAG) && result[2] == SB_CTL_ST_OK) {
         sb_ctl_cmd_t parsed;
         uint8_t opcode, request_id;
         sb_ctl_status_t error;
@@ -172,8 +170,8 @@ static void control_poll(void)
         control_execute(&command);
     } else {
         const control_state_t state = control_snapshot();
-        if (s_idle != NULL && state.connected && !state.protocol_received) {
-            s_idle();
+        if (s_idle != NULL && state.connected && !sb_ble_control_has_protocol()) {
+            s_idle();   // heartbeat: no protocol selected yet
         }
     }
 }
@@ -189,7 +187,9 @@ static void control_task(void *arg)
 esp_err_t sb_ble_control_init(const sb_ctl_platform_t *platform, sb_control_idle_fn idle,
                              sb_control_poweroff_fn poweroff)
 {
-    if (platform == NULL || platform->select_source == NULL) {
+    if (platform == NULL || platform->select_source == NULL ||
+        (platform->records_build && (platform->get_filter == NULL || platform->set_filter == NULL ||
+                                     platform->fpga_cmd == NULL))) {
         return ESP_ERR_INVALID_ARG;
     }
     if (s_queue != NULL) {
@@ -200,9 +200,14 @@ esp_err_t sb_ble_control_init(const sb_ctl_platform_t *platform, sb_control_idle
         return ESP_ERR_NO_MEM;
     }
     s_platform = *platform;
-    s_platform.get_filter = control_get_filter;
-    s_platform.set_filter = control_set_filter;
-    s_platform.get_active_source = control_get_filter;
+    if (!s_platform.records_build) {
+        // Simulated sources: the protocol belongs to the BLE session.
+        s_platform.get_filter = control_get_filter;
+        s_platform.set_filter = control_set_filter;
+        s_platform.get_active_source = control_get_filter;
+    } else if (s_platform.get_active_source == NULL) {
+        s_platform.get_active_source = s_platform.get_filter;
+    }
     s_poweroff = poweroff;
     s_idle = idle;
     s_state.gatts_if = ESP_GATT_IF_NONE;

@@ -69,7 +69,7 @@ static void can_stream_task(void *arg)
         sb_can_record_t record = {.id = 0x500u + (s_frame_counter & 0x7Fu), .dlc = 8, .flags = 0x18};
         memcpy(record.data, data, sizeof(data));
         size_t packed;
-        const size_t len = sb_can_encode_frame(frame.buf, sizeof(frame.buf), 0, &record, 1, 0, false, &packed);
+        const size_t len = sb_can_encode_frame(frame.buf, sizeof(frame.buf), &record, 1, 0, false, &packed);
         if (len && sb_frame_output_ready(&s_output) && s_output.tx(frame.buf, len)) s_frames_sent++;
 
         s_frame_counter++;

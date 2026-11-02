@@ -16,13 +16,14 @@ typedef void (*sb_control_idle_fn)(void);
 typedef void (*sb_control_poweroff_fn)(uint8_t outcome);
 
 // All platform callbacks execute on the worker; ctx identifies the BLE session.
-// Filter getters/setters are supplied internally. Initialize before advertising.
+// V5 FPGA build (records_build): the platform supplies get_filter (the protocol
+// the FPGA controller wants), set_filter and fpga_cmd. Simulated-source build:
+// the filter getters/setters are supplied internally (per BLE session).
+// Initialize before advertising.
 esp_err_t sb_ble_control_init(const sb_ctl_platform_t *platform, sb_control_idle_fn idle,
                              sb_control_poweroff_fn poweroff);
 sb_bus_type_t sb_ble_control_get_protocol(void);
 bool sb_ble_control_has_protocol(void);
-bool sb_ble_control_forward_allowed(const uint8_t *frame, size_t len);
-bool sb_ble_control_transport_forwarded(uint8_t transport);
 void sb_ble_control_set_handles(uint16_t command, uint16_t result, uint16_t result_cccd);
 void sb_ble_control_on_event(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
                              const esp_ble_gatts_cb_param_t *param);

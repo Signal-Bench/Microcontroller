@@ -54,7 +54,7 @@ static void check_protocol_selection(void)
     uint8_t packet[SB_STREAM_MAX_PAYLOAD];
     uint8_t values[239];
     for (size_t i = 0; i < sizeof(values); i++) values[i] = (uint8_t)i;
-    const sb_wire_status_t status = {.battery_pct = 57, .fpga_errors = SB_FPGA_ERROR_CRC,
+    const sb_wire_status_t status = {.battery_pct = 57, .fpga_errors = SB_FPGA_ERROR_BUS_STUCK,
                                       .mcu_errors = SB_MCU_ERROR_BLE};
     for (uint8_t protocol = SB_BUS_I2C; protocol < SB_BUS_COUNT; protocol++) {
         assert(sb_wire_write_header(packet, sizeof(packet), protocol, SB_STREAM_FLAG_DROPPED, 0));
@@ -182,7 +182,7 @@ int main(void)
     memcpy(before_status, sent_frame, sent_len);
     sent_frame[1] = SB_FPGA_ERROR_DROPPED;
     sent_frame[2] = SB_MCU_ERROR_FRAME_LOSS;
-    sb_wire_status_t status = {.battery_pct = 57, .fpga_errors = SB_FPGA_ERROR_CRC,
+    sb_wire_status_t status = {.battery_pct = 57, .fpga_errors = SB_FPGA_ERROR_BUS_STUCK,
                                .mcu_errors = SB_MCU_ERROR_BLE};
     assert(sb_wire_apply_status(sent_frame, sent_len, &status));
     assert(sent_frame[0] == 57 && sent_frame[1] == 0x14 && sent_frame[2] == 0x48);

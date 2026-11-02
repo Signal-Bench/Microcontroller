@@ -1,30 +1,49 @@
-CC = gcc
+# Host tests for the V5 MCU FPGA-link code (pure C, no ESP-IDF).
+#   make            build + run all tests
+#   make vectors    write the BLE notification vectors to $(VECTORS_DIR)
+CC ?= gcc
 CFLAGS = -std=c11 -Wall -Wextra -Werror -g -fsanitize=address,undefined
-TARGET = ../../../build/test_spi_frame
-LINK_TARGET = ../../../build/test_fpga_link
-REC_TARGET = ../../../build/test_link_records
+B = ../../../build/host_tests
 SBB_INC = ../../../components/signalbench_board/include
-WIRE_HDR = ../../signalbench_wire_format.h
-# FPGA testbench vectors with CAN/UART records, if the FPGA side has produced them.
-REC_VECTORS ?= $(wildcard ../../../../../fpga_bringup/can_frame_link_board/frames_vectors_esp.txt)
+VECTORS_DIR ?= $(HOME)/Documents/capstone/v5-vectors/mcu
 
-.PHONY: test
-test: $(TARGET) $(LINK_TARGET) $(REC_TARGET)
-	$(TARGET)
-	$(LINK_TARGET) vectors/fpga_frames.txt
-	$(REC_TARGET) $(REC_VECTORS)
+LINK_SRC = ../signalbench_fpga_link.c
+REC_SRC = ../signalbench_link_records.c
+ENGINE_SRC = $(LINK_SRC) $(REC_SRC) ../signalbench_fpga_ctl.c ../signalbench_v5_engine.c ../../signalbench_ble_control_proto.c fpga_model.c
+HDRS = $(wildcard ../*.h) ../../signalbench_wire_format.h ../../signalbench_ble_control_proto.h ../../signalbench_stream_types.h fpga_model.h test_util.h
 
-$(TARGET): test_spi_frame.c ../signalbench_fpga_spi_frame.c ../signalbench_fpga_spi_frame.h ../../signalbench_stream_frame.c ../../signalbench_stream_frame.h ../../signalbench_stream_iface.h ../../signalbench_stream_types.h $(WIRE_HDR) stubs/esp_log.h stubs/sdkconfig.h
-	mkdir -p ../../../build
-	$(CC) $(CFLAGS) -I.. -I../.. -Istubs test_spi_frame.c ../signalbench_fpga_spi_frame.c ../../signalbench_stream_frame.c -o $(TARGET)
+TESTS = $(B)/test_fpga_link $(B)/test_link_records $(B)/test_v5_engine $(B)/test_battery_frame $(B)/test_spi_frame
 
-# The framed FPGA link. vectors/fpga_frames.txt comes from `make vectors` in
-# fpga-code/spi_frame_stream: real RTL frames this parser must agree with.
-$(LINK_TARGET): test_fpga_link.c ../signalbench_fpga_link.c ../signalbench_fpga_link.h vectors/fpga_frames.txt
-	mkdir -p ../../../build
-	$(CC) $(CFLAGS) -I.. test_fpga_link.c ../signalbench_fpga_link.c -o $(LINK_TARGET)
+.PHONY: test vectors clean
+test: $(TESTS)
+	@set -e; for t in $(TESTS); do $$t; done
 
-# CAN/UART sniffer records -> SB frames, and the battery frame (CONTRACT.md).
-$(REC_TARGET): test_link_records.c ../signalbench_link_records.c ../signalbench_link_records.h ../../signalbench_battery_frame.c ../../signalbench_battery_frame.h $(WIRE_HDR) $(SBB_INC)/sbb_report.h
-	mkdir -p ../../../build
-	$(CC) $(CFLAGS) -I.. -I../.. -I$(SBB_INC) test_link_records.c ../signalbench_link_records.c ../../signalbench_battery_frame.c -o $(REC_TARGET)
+$(B):
+	mkdir -p $(B)
+
+$(B)/test_fpga_link: test_fpga_link.c fpga_model.c $(LINK_SRC) $(HDRS) | $(B)
+	$(CC) $(CFLAGS) -I.. -I../.. test_fpga_link.c fpga_model.c $(LINK_SRC) -o $@
+
+$(B)/test_link_records: test_link_records.c $(REC_SRC) $(HDRS) | $(B)
+	$(CC) $(CFLAGS) -I.. -I../.. test_link_records.c $(REC_SRC) -o $@
+
+$(B)/test_v5_engine: test_v5_engine.c $(ENGINE_SRC) $(HDRS) | $(B)
+	$(CC) $(CFLAGS) -I.. -I../.. test_v5_engine.c $(ENGINE_SRC) -o $@
+
+$(B)/gen_v5_vectors: gen_v5_vectors.c $(ENGINE_SRC) $(HDRS) | $(B)
+	$(CC) $(CFLAGS) -I.. -I../.. gen_v5_vectors.c $(ENGINE_SRC) -o $@
+
+# Test-only battery/link-statistics frame (CONTRACT.md 2, 7.2).
+$(B)/test_battery_frame: test_battery_frame.c ../../signalbench_battery_frame.c ../../signalbench_battery_frame.h $(SBB_INC)/sbb_report.h test_util.h | $(B)
+	$(CC) $(CFLAGS) -I.. -I../.. -I$(SBB_INC) test_battery_frame.c ../../signalbench_battery_frame.c -o $@
+
+# Stream frame builder + BLE status header helpers.
+$(B)/test_spi_frame: test_spi_frame.c ../signalbench_fpga_spi_frame.c ../../signalbench_stream_frame.c ../../signalbench_wire_format.h stubs/esp_log.h stubs/sdkconfig.h | $(B)
+	$(CC) $(CFLAGS) -I.. -I../.. -Istubs test_spi_frame.c ../signalbench_fpga_spi_frame.c ../../signalbench_stream_frame.c -o $@
+
+vectors: $(B)/gen_v5_vectors
+	mkdir -p $(VECTORS_DIR)
+	$(B)/gen_v5_vectors $(VECTORS_DIR)
+
+clean:
+	rm -rf $(B)

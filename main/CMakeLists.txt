@@ -1,10 +1,11 @@
 idf_component_register(
     SRCS
         "fpga_spi_live/signalbench_fpga_spi_live.c"
-        "fpga_spi_live/signalbench_fpga_spi_control.c"
         "fpga_spi_live/signalbench_fpga_spi_frame.c"
         "fpga_spi_live/signalbench_fpga_link.c"
         "fpga_spi_live/signalbench_link_records.c"
+        "fpga_spi_live/signalbench_fpga_ctl.c"
+        "fpga_spi_live/signalbench_v5_engine.c"
         "signalbench_stream_frame.c"
         "signalbench_stream_uart.c"
         "signalbench_stream_can.c"

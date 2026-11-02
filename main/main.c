@@ -22,7 +22,6 @@
 #include "signalbench_ble_control.h"
 #include "sbb.h"
 #include "sdkconfig.h"
-#include "fpga_spi_live/signalbench_fpga_spi_frame.h"
 #include "fpga_spi_live/signalbench_link_records.h"
 #include "fpga_spi_live/signalbench_fpga_spi_live.h"
 #include "signalbench_wire_format.h"
@@ -39,8 +38,8 @@
 #define CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_MIRROR_RAW_HEX 0
 #endif
 
-#ifndef CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS
-#define CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS 0
+#ifndef CONFIG_SIGNALBENCH_SPI_LIVE_FPGA
+#define CONFIG_SIGNALBENCH_SPI_LIVE_FPGA 0
 #endif
 
 #define APP_ID_PLACEHOLDER 0
@@ -194,15 +193,10 @@ bool sb_ble_stream_ready(void)
     if (!sb_ble_link_ready()) {
         return false;
     }
-#if CONFIG_SIGNALBENCH_SPI_LIVE_FPGA && CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS
-    // CAN records are packed to whatever the MTU allows; only refuse an MTU
-    // that cannot carry one worst-case record (and so before the exchange).
-    if (gatt_mtu < SB_CAN_FRAME_MIN_LEN + 3u) {
-        return false;
-    }
-#elif CONFIG_SIGNALBENCH_SPI_LIVE_FPGA
-    if (sb_stream_manager_get_active() == SB_BUS_SPI &&
-        gatt_mtu < SB_SPI_FRAME_OVERHEAD + SB_FPGA_SPI_CHUNK_LEN + 3u) {
+#if CONFIG_SIGNALBENCH_SPI_LIVE_FPGA
+    // Records are packed to whatever the MTU allows; only refuse an MTU that
+    // cannot carry one worst-case record group (and so before the exchange).
+    if (gatt_mtu < SB_REC_PKT_MIN_LEN + 3u) {
         return false;
     }
 #endif
@@ -256,9 +250,8 @@ bool sb_ble_send_data_stream(const uint8_t *data, size_t len)
     if (!sb_ble_link_ready()) {
         return false;
     }
-    // A filtered packet is consumed, not retried forever. Check the source's
-    // protocol before it is masked as FF for the initial no-protocol state.
-    if (!sb_ble_control_forward_allowed(data, len)) return true;
+    // No MCU-side protocol filtering: in the V5 build the FPGA captures only the
+    // selected protocol (PROTO_SEL), so every packet is forwarded.
     if (notify_congested) return false;
     // The empty unselected heartbeat fits the default ATT MTU. Captured values
     // stream before selection too, subject to the normal payload/MTU limits.
@@ -323,20 +316,25 @@ static sb_ctl_status_t control_select_source(void *ctx, uint8_t transport)
 {
     (void)ctx;
 #if CONFIG_SIGNALBENCH_SPI_LIVE_FPGA
-    const esp_err_t err = sb_stream_manager_set_fpga_protocol((sb_bus_type_t)transport);
+    (void)transport;
+    return SB_CTL_ST_NOT_SUPPORTED;   // V5: SET_MODE goes through control_fpga_cmd
 #else
     const esp_err_t err = sb_stream_manager_select((sb_bus_type_t)transport);
-#endif
     if (err == ESP_OK) return SB_CTL_ST_OK;
     if (err == ESP_ERR_NOT_SUPPORTED) return SB_CTL_ST_NOT_SUPPORTED;
     if (err == ESP_ERR_INVALID_ARG) return SB_CTL_ST_BAD_ARGUMENT;
     return SB_CTL_ST_FAILED;
+#endif
 }
 
 static bool control_get_enabled(void *ctx)
 {
     (void)ctx;
+#if CONFIG_SIGNALBENCH_SPI_LIVE_FPGA
+    return sb_fpga_spi_live_stream_enabled();
+#else
     return sb_stream_manager_get_enable();
+#endif
 }
 
 static void control_set_enabled(void *ctx, bool enabled)
@@ -348,23 +346,42 @@ static void control_set_enabled(void *ctx, bool enabled)
 static sb_ctl_status_t control_set_baud(void *ctx, uint8_t channel, uint32_t baud)
 {
     (void)ctx; (void)channel; (void)baud;
-    return SB_CTL_ST_NOT_SUPPORTED; // FPGA divisors are fixed at build time.
+    return SB_CTL_ST_NOT_SUPPORTED; // simulated sources; V5 uses control_fpga_cmd
 }
 
 static uint32_t control_get_baud(void *ctx, uint8_t channel)
 {
     (void)ctx;
-#if CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS
-    static const uint32_t bauds[SB_CTL_UART_CHANNELS] = {
-        CONFIG_SIGNALBENCH_FPGA_UART0_BAUD, CONFIG_SIGNALBENCH_FPGA_UART1_BAUD,
-        CONFIG_SIGNALBENCH_FPGA_UART2_BAUD, CONFIG_SIGNALBENCH_FPGA_UART3_BAUD,
-    };
-    return channel < SB_CTL_UART_CHANNELS ? bauds[channel] : 0u;
-#else
     (void)channel;
+#if CONFIG_SIGNALBENCH_SPI_LIVE_FPGA
+    return sb_fpga_spi_live_uart_baud();
+#else
     return 0u;
 #endif
 }
+
+#if CONFIG_SIGNALBENCH_SPI_LIVE_FPGA
+// V5: the protocol the FPGA register controller wants (SB_BUS_NONE if none).
+static uint8_t control_get_protocol(void *ctx)
+{
+    (void)ctx;
+    return sb_fpga_spi_live_protocol();
+}
+
+static void control_protocol_set(void *ctx, uint8_t transport)
+{
+    (void)ctx;
+    (void)transport;   // already stored by the controller (control_fpga_cmd)
+}
+
+// V5: FPGA commands (02-05, 08-0E) run through the register controller; this
+// waits until the FPGA confirmed them (or 1 s, then FAILED).
+static sb_ctl_status_t control_fpga_cmd(void *ctx, const sb_ctl_cmd_t *cmd, uint8_t *data, size_t *data_len)
+{
+    (void)ctx;
+    return sb_fpga_spi_live_command(cmd, data, data_len);
+}
+#endif
 
 static sb_ctl_status_t control_get_status(void *ctx, sb_ctl_board_status_t *out)
 {
@@ -409,7 +426,14 @@ static void control_poweroff(uint8_t predicted)
 }
 
 static const sb_ctl_platform_t control_platform = {
-    .records_build = CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS,
+    .records_build = CONFIG_SIGNALBENCH_SPI_LIVE_FPGA,
+    .baud_runtime_supported = CONFIG_SIGNALBENCH_SPI_LIVE_FPGA,
+#if CONFIG_SIGNALBENCH_SPI_LIVE_FPGA
+    .get_filter = control_get_protocol,
+    .set_filter = control_protocol_set,
+    .get_active_source = control_get_protocol,
+    .fpga_cmd = control_fpga_cmd,
+#endif
     .select_source = control_select_source,
     .get_stream_enabled = control_get_enabled,
     .set_stream_enabled = control_set_enabled,

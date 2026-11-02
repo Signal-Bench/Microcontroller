@@ -1,41 +1,32 @@
 #pragma once
 
-// FPGA sniffer records (CAN + UART + probe edge counter) -> SignalBench SB frames.
+// FPGA capture records (V5) -> BLE packets with per-record TLV groups.
 //
-// Authoritative format: validation/battery_can_chain/CONTRACT.md (SignalBench
-// repo): section 1 (CAN record), 2 (CAN SB frame), 4 + 5 (UART record and
-// UART SB frame; section 5 supersedes the 1-bit channel of section 4), 7.1 + 7.2
-// (UART channel 3 on P1.9, edge-counter record on P1.10 -> DIO SB frame).
+// Record formats: notes/V5_FPGA_SPEC.md section 7 (DIO), 7b (UART) and 8
+// (CAN, I2C, SPI). BLE format: docs/STATUS_TLV_PACKET_FORMAT.md.
 //
 // The FPGA pushes each record atomically as u16 link samples; the link sends
-// samples little-endian, so record bytes arrive in their original order.
-// CAN, UART and counter records are interleaved in arrival order. Alignment is kept by
-// length-by-marker (start marker -> record length -> end marker check); the
-// parser only scans for a new alignment after a bad record (resync).
+// samples little-endian, so record bytes arrive in their original order. The
+// FPGA streams one protocol at a time, but the parser accepts any mix.
+// Alignment is kept by length-by-marker (start marker -> record length -> end
+// marker check); the parser only scans for a new alignment after a bad record.
 //
-// CAN record, 20 bytes:
-//   0      0xAA
-//   1      flags {ide, rtr, overload, ack_ok, crc_ok, err[2:0]} (bit7..bit0)
-//   2-5    identifier, 29 bits right-justified, BIG-endian
-//   6      {dropped, 3'b000, dlc[3:0]}
-//   7-14   data[0..7], left-justified
-//   15-18  timestamp, bit times since FPGA reset, BIG-endian, latched at SOF
-//   19     0x55
+// CAN record, 20 B:   AA | flags {ide,rtr,overload,ack_ok,crc_ok,err[2:0]} | id u32 BE (29 bits) |
+//                     {dropped,000,dlc[3:0]} | data[8] | timestamp u32 BE (us, at SOF) | 55
+// UART record, 8 B:   C5 | {line,res,ferr,brk,dropped,parity_err,res,bit8} | data[7:0] |
+//                     timestamp u32 BE (us, start-bit edge) | 5A
+// DIO record, 8 B:    D1 | levels | edge mask | timestamp u32 BE (us) | 1D
+// I2C record, 20 B:   B2 | {rw,rstart,stop,timeout,dropped,cont,res,res} | addr (6:0) | len 0-8 |
+//                     data[8] | ack u16 BE (bit 8 address, bits 7:0 data) | timestamp u32 BE | 00 | 2B
+// SPI record, 24 B:   A6 | {cs_end,cont,res,res,dropped,res,res,res} | count 0-8 | mosi[8] | miso[8] |
+//                     timestamp u32 BE (us, at CS assert) | 6A
 //
-// UART record, 8 bytes (section 5):
-//   0      0xC5
-//   1      {chan[1:0], framing_err, brk, dropped, 3'b000} (bit7..bit0)
-//   2      data byte (0x00 on break)
-//   3-6    timestamp, microseconds since FPGA reset, BIG-endian (start-bit edge)
-//   7      0x5A
-//
-// Counter record, 12 bytes (section 7.1), every 100 ms (FPGA heartbeat):
-//   0      0xE7
-//   1      {level, 3'b000, dropped, 3'b000} (bit7 = filtered level now, bit3 = dropped)
-//   2-5    rise, filtered rising edges on P1.10 since configuration, BIG-endian
-//   6-9    timestamp, microseconds since configuration, BIG-endian
-//   10     glitch, rejected transitions since the previous record (saturates at 255)
-//   11     0x7E
+// BLE TLV groups (all multibyte values little-endian):
+//   CAN  (03): 40 04 id | 41 01 dlc | [42 n data] | 43 02 flags st | 44 04 ts
+//   UART (04): 52 01 line | 50 04 baud | 54 04 ts | 51 n data | [55 m bit8 mask] | [53 01 status]
+//   DIO  (02): 30 01 levels | 31 01 edges | 32 04 ts
+//   I2C  (00): 20 01 (addr<<1)|rw | [21 n data] | 22 02 ack | 23 01 status | 24 04 ts
+//   SPI  (01): 60 n mosi | 61 n miso | 62 01 status | 63 04 ts
 //
 // Pure C, no ESP-IDF dependency: host-tested by tests/test_link_records.c.
 
@@ -44,54 +35,87 @@
 #include <stdint.h>
 #include "../signalbench_wire_format.h"
 
-// ---- CAN record ----
+// ---- record markers and lengths ----
 #define SB_CAN_REC_LEN        20u
 #define SB_CAN_REC_START      0xAAu
 #define SB_CAN_REC_END        0x55u
-#define SB_CAN_REC_SAMPLES    (SB_CAN_REC_LEN / 2u)   // u16 link samples per record
-
-#define SB_CAN_REC_FLAG_IDE   0x80u
-#define SB_CAN_REC_FLAG_RTR   0x40u
-#define SB_CAN_REC_DROPPED    0x80u                   // byte 6 bit 7
-#define SB_CAN_REC_DLC_MASK   0x0Fu
-#define SB_CAN_MAX_DATA       8u
-
-// ---- UART record ----
 #define SB_UART_REC_LEN       8u
 #define SB_UART_REC_START     0xC5u
 #define SB_UART_REC_END       0x5Au
-#define SB_UART_CHANNELS      4u      // 0 RS-232 RX (P1.7), 1 RS-232 TX (P1.8), 2 RS-485, 3 probe P1.9
-#define SB_UART_REC_CHAN_SHIFT 6u
+#define SB_DIO_REC_LEN        8u
+#define SB_DIO_REC_START      0xD1u
+#define SB_DIO_REC_END        0x1Du
+#define SB_I2C_REC_LEN        20u
+#define SB_I2C_REC_START      0xB2u
+#define SB_I2C_REC_END        0x2Bu
+#define SB_SPI_REC_LEN        24u
+#define SB_SPI_REC_START      0xA6u
+#define SB_SPI_REC_END        0x6Au
+#define SB_LINK_REC_MAX_LEN   SB_SPI_REC_LEN
+
+// ---- CAN record fields ----
+#define SB_CAN_REC_FLAG_IDE   0x80u
+#define SB_CAN_REC_FLAG_RTR   0x40u
+#define SB_CAN_REC_ERR_MASK   0x07u
+#define SB_CAN_REC_DROPPED    0x80u   // byte 6 bit 7
+#define SB_CAN_REC_DLC_MASK   0x0Fu
+#define SB_CAN_MAX_DATA       8u
+
+// ---- UART record byte 1 ----
+#define SB_UART_REC_LINE_TX   0x80u
 #define SB_UART_REC_FERR      0x20u
 #define SB_UART_REC_BRK       0x10u
 #define SB_UART_REC_DROPPED   0x08u
+#define SB_UART_REC_PARITY    0x04u
+#define SB_UART_REC_BIT8      0x01u
 
-// ---- Counter record (P1.10 edge counter, section 7.1) ----
-#define SB_CTR_REC_LEN        12u
-#define SB_CTR_REC_START      0xE7u
-#define SB_CTR_REC_END        0x7Eu
-#define SB_CTR_REC_LEVEL      0x80u   // byte 1 bit 7
-#define SB_CTR_REC_DROPPED    0x08u   // byte 1 bit 3
+// ---- I2C record byte 1 ----
+#define SB_I2C_REC_RW         0x80u
+#define SB_I2C_REC_RSTART     0x40u
+#define SB_I2C_REC_STOP       0x20u
+#define SB_I2C_REC_TIMEOUT    0x10u
+#define SB_I2C_REC_DROPPED    0x08u
+#define SB_I2C_REC_CONT       0x04u
+#define SB_I2C_MAX_DATA       8u
 
-#define SB_LINK_REC_MAX_LEN   SB_CAN_REC_LEN
-_Static_assert(SB_UART_REC_LEN <= SB_LINK_REC_MAX_LEN && SB_CTR_REC_LEN <= SB_LINK_REC_MAX_LEN,
-               "parser buffer must hold the longest record");
+// ---- SPI record byte 1 ----
+#define SB_SPI_REC_CS_END     0x80u
+#define SB_SPI_REC_CONT       0x40u
+#define SB_SPI_REC_DROPPED    0x08u
+#define SB_SPI_MAX_DATA       8u
 
-// ---- SB frame TLVs (TRANSPORT_DECODING_REFERENCE.md + CONTRACT.md) ----
+// ---- BLE protocol codes (header byte 3) ----
+#define SB_I2C_TRANSPORT      0x00u
+#define SB_SPI_TRANSPORT      0x01u
+#define SB_DIO_TRANSPORT      0x02u
 #define SB_CAN_TRANSPORT      0x03u
 #define SB_UART_TRANSPORT     0x04u
-#define SB_DIO_TRANSPORT      0x02u
-#define SB_TLV_DIO_CHAN_MASK  0x30u   // 1 byte
-#define SB_TLV_DIO_EDGE_CTR   0x33u   // 10 bytes: u32 rise LE, u32 ts_us LE, u8 glitch, u8 flags
-#define SB_DIO_PROBE2_MASK    0x02u   // PROBE2 = P1.10
-#define SB_DIO_EDGE_CTR_LEN   10u
+
+// ---- TLV tags ----
+#define SB_TLV_OVERFLOW       0x03u   // 2 bytes LE: dropped-record count (CAN, UART packets)
+#define SB_TLV_CAN_ID         0x40u
+#define SB_TLV_CAN_DLC        0x41u
+#define SB_TLV_CAN_DATA       0x42u
 #define SB_TLV_CAN_STATUS     0x43u   // 2 bytes {FPGA flags, bit0 rec dropped | bit1 link dropped}
-#define SB_TLV_CAN_TIMESTAMP  0x44u   // 4 bytes, bit times, little-endian
-#define SB_TLV_UART_BAUD_ID   0x50u   // 4 bytes LE, inside each run group (section 5)
-#define SB_TLV_UART_DATA_ID   0x51u
-#define SB_TLV_UART_CHANNEL   0x52u   // 1 byte
+#define SB_TLV_CAN_TIMESTAMP  0x44u   // 4 bytes, us, LE
+#define SB_TLV_UART_BAUD_ID   0x50u   // 4 bytes LE
+#define SB_TLV_UART_DATA_ID   0x51u   // n bytes, data bits 7:0
+#define SB_TLV_UART_LINE      0x52u   // 1 byte: 0 RX, 1 TX
 #define SB_TLV_UART_STATUS    0x53u   // 1 byte, only when nonzero
 #define SB_TLV_UART_TIMESTAMP 0x54u   // 4 bytes, us, LE, first byte of the run
+#define SB_TLV_UART_BIT8      0x55u   // ceil(n/8) bytes: bit k = data bit 8 of byte k; only when any is set
+#define SB_TLV_DIO_LEVELS     0x30u   // 1 byte, bit n = IDC(n+1)
+#define SB_TLV_DIO_EDGES      0x31u   // 1 byte, channels that changed (0 = starting snapshot)
+#define SB_TLV_DIO_TIMESTAMP  0x32u   // 4 bytes, us, LE
+#define SB_TLV_I2C_ADDR       0x20u   // 1 byte: (address << 1) | R/W (1 = read)
+#define SB_TLV_I2C_DATA       0x21u   // n bytes; omitted when n = 0
+#define SB_TLV_I2C_ACK        0x22u   // 2 bytes LE: bit 8 address ACK, bits 7:0 data bytes 0-7 (1 = ACK)
+#define SB_TLV_I2C_STATUS     0x23u   // 1 byte
+#define SB_TLV_I2C_TIMESTAMP  0x24u   // 4 bytes, us, LE, at START
+#define SB_TLV_SPI_MOSI       0x60u   // n bytes (starts a group, also when n = 0)
+#define SB_TLV_SPI_MISO       0x61u   // n bytes
+#define SB_TLV_SPI_STATUS     0x62u   // 1 byte
+#define SB_TLV_SPI_TIMESTAMP  0x63u   // 4 bytes, us, LE, at CS assert
 
 #define SB_CAN_STATUS_REC_DROPPED  0x01u
 #define SB_CAN_STATUS_LINK_DROPPED 0x02u
@@ -99,32 +123,47 @@ _Static_assert(SB_UART_REC_LEN <= SB_LINK_REC_MAX_LEN && SB_CTR_REC_LEN <= SB_LI
 #define SB_UART_STATUS_FERR        0x01u  // framing error on the last byte of the run
 #define SB_UART_STATUS_BRK         0x02u  // break (last byte of the run, data 0x00)
 #define SB_UART_STATUS_DROPPED     0x04u  // record(s) lost before the first byte of the run
+#define SB_UART_STATUS_PARITY      0x08u  // parity error on the last byte of the run
 
-#define SB_CTR_FLAG_LEVEL          0x01u  // 0x33 flags: filtered level of P1.10 at the record
-#define SB_CTR_FLAG_REC_DROPPED    0x02u  // FPGA lost record(s) of any type before this one
-#define SB_CTR_FLAG_LINK_DROPPED   0x04u  // link drop since the previous DIO SB frame
+// I2C 23 status: same bit positions as the FPGA record's flags byte (R/W moved to tag 20).
+#define SB_I2C_STATUS_RSTART       0x40u
+#define SB_I2C_STATUS_STOP         0x20u
+#define SB_I2C_STATUS_TIMEOUT      0x10u
+#define SB_I2C_STATUS_DROPPED      0x08u  // record(s) lost before this one (FPGA or link)
+#define SB_I2C_STATUS_CONT         0x04u
 
-// V2 header + Overflow TLV (4, when drops are pending).
-#define SB_CAN_FRAME_FIXED_LEN     (SB_WIRE_HEADER_LEN + 4u)
-// One CAN record group with 8 data bytes: 40(6) + 41(3) + 42(10) + 43(4) + 44(6).
-#define SB_CAN_GROUP_MAX_LEN       29u
-#define SB_CAN_GROUP_MIN_LEN       19u     // DLC 0 / RTR: 40(6) + 41(3) + 43(4) + 44(6), no 0x42
-// Smallest output that can carry one worst-case CAN record.
-#define SB_CAN_FRAME_MIN_LEN       (SB_CAN_FRAME_FIXED_LEN + SB_CAN_GROUP_MAX_LEN)
+// SPI 62 status: same bit positions as the FPGA record's flags byte.
+#define SB_SPI_STATUS_CS_END       0x80u
+#define SB_SPI_STATUS_CONT         0x40u
+#define SB_SPI_STATUS_DROPPED      0x08u  // record(s) lost before this one (FPGA or link)
 
-// UART run group: 52(3) + 50(6) + 54(6) + 51(2 + n) [+ 53(3)].
-#define SB_UART_GROUP_OVERHEAD     17u
+// ---- group sizes ----
+#define SB_PKT_FIXED_LEN           (SB_WIRE_HEADER_LEN + 4u)   // header + optional Overflow TLV
+#define SB_CAN_GROUP_MAX_LEN       29u     // 40(6) + 41(3) + 42(10) + 43(4) + 44(6)
+#define SB_CAN_GROUP_MIN_LEN       19u     // DLC 0 / RTR: no 0x42
+#define SB_CAN_FRAME_MIN_LEN       (SB_PKT_FIXED_LEN + SB_CAN_GROUP_MAX_LEN)
+#define SB_UART_GROUP_OVERHEAD     17u     // 52(3) + 50(6) + 54(6) + 51(2)
 #define SB_UART_STATUS_TLV_LEN     3u
-#define SB_UART_FRAME_FIXED_LEN    (SB_WIRE_HEADER_LEN + 4u)
-#define SB_UART_FRAME_MIN_LEN      (SB_UART_FRAME_FIXED_LEN + SB_UART_GROUP_OVERHEAD + 1u + SB_UART_STATUS_TLV_LEN)
-// A run also breaks when the start-to-start gap exceeds 11 byte times
-// (= idle gap > 10 byte times; 1 byte time = 10 bit times for 8-N-1).
+#define SB_UART_FRAME_MIN_LEN      (SB_PKT_FIXED_LEN + SB_UART_GROUP_OVERHEAD + 1u + 3u + SB_UART_STATUS_TLV_LEN)
+#define SB_DIO_GROUP_LEN           12u     // 30(3) + 31(3) + 32(6)
+#define SB_I2C_GROUP_MAX_LEN       26u     // 20(3) + 21(10) + 22(4) + 23(3) + 24(6)
+#define SB_I2C_GROUP_MIN_LEN       16u
+#define SB_SPI_GROUP_MAX_LEN       29u     // 60(10) + 61(10) + 62(3) + 63(6)
+#define SB_SPI_GROUP_MIN_LEN       13u
+// Smallest notification that can carry one worst-case record of any type.
+#define SB_REC_PKT_MIN_LEN         (SB_PKT_FIXED_LEN + SB_CAN_GROUP_MAX_LEN)
+_Static_assert(SB_REC_PKT_MIN_LEN >= SB_UART_FRAME_MIN_LEN, "UART run must fit the minimum packet");
+_Static_assert(SB_REC_PKT_MIN_LEN >= SB_WIRE_HEADER_LEN + SB_SPI_GROUP_MAX_LEN, "SPI group must fit");
+
+// A UART run also breaks when the start-to-start gap exceeds 11 byte times
+// (= idle gap > 10 byte times; 1 byte time = 10 bit times).
 #define SB_UART_RUN_GAP_BYTES      10u
 #define SB_UART_MAX_RUN            255u    // 0x51 length is one byte
 
+// ---- decoded records ----
 typedef struct {
     uint32_t id;          // 29-bit identifier (11-bit IDs right-justified)
-    uint32_t timestamp;   // bit times since FPGA reset
+    uint32_t timestamp;   // us since the capture started
     uint8_t flags;        // record byte 1, verbatim
     uint8_t dlc;          // raw 4-bit DLC from the wire (0..15)
     bool dropped;         // record byte 6 bit 7: FPGA lost record(s) before this one
@@ -132,31 +171,59 @@ typedef struct {
 } sb_can_record_t;
 
 typedef struct {
-    uint32_t timestamp;   // microseconds since FPGA reset, start-bit edge
-    uint8_t chan;         // 0..3 (3 = probe P1.9, section 7.1)
-    uint8_t data;
+    uint32_t timestamp;   // us since the capture started, start-bit edge
+    uint16_t data;        // 9 bits (bit 8 only in 9-bit mode)
+    uint8_t line;         // 0 RX, 1 TX
     bool framing_err;
     bool brk;
+    bool parity_err;
     bool dropped;         // FPGA lost record(s) of any type before this one
 } sb_uart_record_t;
 
-// DIO outputs one digital state byte per input record.
-#define SB_CTR_FRAME_FIXED_LEN SB_WIRE_HEADER_LEN
-#define SB_CTR_GROUP_LEN 1u
-#define SB_CTR_FRAME_MIN_LEN (SB_WIRE_HEADER_LEN + 1u)
+typedef struct {
+    uint32_t timestamp;   // us
+    uint8_t levels;       // bit n = IDC(n+1); bit 1 (IDC2) always 0
+    uint8_t edges;        // channels that changed; 0 = starting snapshot
+} sb_dio_record_t;
 
 typedef struct {
-    uint32_t rise;        // filtered rising edges since FPGA configuration (wraps at 2^32)
-    uint32_t timestamp;   // microseconds since FPGA configuration
-    uint8_t glitch;       // rejected transitions since the previous record (saturating)
-    bool level;           // filtered P1.10 level now
-    bool dropped;         // FPGA lost record(s) of any type before this one
-} sb_ctr_record_t;
+    uint32_t timestamp;   // us, at START
+    uint16_t ack;         // bit 8 address ACK, bits 7:0 data bytes 0-7
+    uint8_t flags;        // record byte 1, verbatim
+    uint8_t addr;         // 7-bit
+    uint8_t len;          // 0..8 (clamped)
+    uint8_t data[SB_I2C_MAX_DATA];
+} sb_i2c_record_t;
 
 typedef struct {
-    uint32_t can_records;
-    uint32_t uart_records;
-    uint32_t ctr_records;
+    uint32_t timestamp;   // us, at CS assert
+    uint8_t flags;        // record byte 1, verbatim
+    uint8_t count;        // 0..8 (clamped)
+    uint8_t mosi[SB_SPI_MAX_DATA];
+    uint8_t miso[SB_SPI_MAX_DATA];
+} sb_spi_record_t;
+
+typedef enum {
+    SB_REC_CAN = 0,
+    SB_REC_UART,
+    SB_REC_DIO,
+    SB_REC_I2C,
+    SB_REC_SPI,
+} sb_rec_kind_t;
+
+typedef struct {
+    uint8_t kind;         // sb_rec_kind_t
+    union {
+        sb_can_record_t can;
+        sb_uart_record_t uart;
+        sb_dio_record_t dio;
+        sb_i2c_record_t i2c;
+        sb_spi_record_t spi;
+    } u;
+} sb_rec_t;
+
+typedef struct {
+    uint32_t records[5];     // per sb_rec_kind_t
     uint32_t resyncs;        // times alignment was lost and searched for again
     uint32_t skipped_bytes;  // bytes discarded while searching for a valid record
 } sb_link_rec_stats_t;
@@ -168,83 +235,80 @@ typedef struct {
     sb_link_rec_stats_t stats;
 } sb_link_rec_parser_t;
 
-typedef struct {
-    sb_can_record_t *can;
-    size_t can_cap;
-    size_t can_n;            // out: records written
-    sb_uart_record_t *uart;
-    size_t uart_cap;
-    size_t uart_n;           // out: records written
-    sb_ctr_record_t *ctr;
-    size_t ctr_cap;          // must be >= 2 (see sb_link_rec_feed)
-    size_t ctr_n;            // out: records written
-} sb_link_rec_out_t;
-
 void sb_link_rec_parser_init(sb_link_rec_parser_t *p);
 
-// Drop any partial record (stream position jumped: link resync). Keeps stats.
+// Drop any partial record (stream position jumped). Keeps stats.
 void sb_link_rec_parser_reset(sb_link_rec_parser_t *p);
 
-// Feed link payload bytes; demultiplex complete records into out->can / out->uart /
-// out->ctr (counts in out->can_n / out->uart_n / out->ctr_n, which are reset to 0 first).
-// Each queue needs free room for what one input byte can complete (CAN 1, UART 3,
-// counter 2); feeding stops early (return < len) when one has less.
-// A record is accepted when its start marker selects its length and the end
-// marker sits at that offset. Otherwise the parser drops one byte, scans to
-// the next start marker and tries again (resync). A partial record at the end
-// of `data` is kept for the next call.
-// Returns the number of input bytes consumed; < len only when a queue filled
-// (the caller sizes the queues so that cannot happen).
-size_t sb_link_rec_feed(sb_link_rec_parser_t *p, const uint8_t *data, size_t len, sb_link_rec_out_t *out);
+// Feed link payload bytes; append complete records to out[*n .. cap) in
+// arrival order (*n is advanced). Feeding stops early (return < len) when the
+// queue has fewer than SB_LINK_REC_FEED_HEADROOM free slots; the caller sizes
+// the queue so that cannot happen. A record is accepted when its start marker
+// selects its length and the end marker sits at that offset. Otherwise the
+// parser drops one byte, scans to the next start marker and tries again. A
+// partial record at the end of `data` is kept for the next call.
+#define SB_LINK_REC_FEED_HEADROOM  ((SB_LINK_REC_MAX_LEN / SB_UART_REC_LEN) + 1u)
+size_t sb_link_rec_feed(sb_link_rec_parser_t *p, const uint8_t *data, size_t len,
+                        sb_rec_t *out, size_t cap, size_t *n);
+
+// Record length for a start marker; 0 if it is not one.
+uint8_t sb_link_rec_len_for(uint8_t start);
 
 bool sb_can_rec_decode(const uint8_t rec[SB_CAN_REC_LEN], sb_can_record_t *out);
 bool sb_uart_rec_decode(const uint8_t rec[SB_UART_REC_LEN], sb_uart_record_t *out);
-bool sb_ctr_rec_decode(const uint8_t rec[SB_CTR_REC_LEN], sb_ctr_record_t *out);
+bool sb_dio_rec_decode(const uint8_t rec[SB_DIO_REC_LEN], sb_dio_record_t *out);
+bool sb_i2c_rec_decode(const uint8_t rec[SB_I2C_REC_LEN], sb_i2c_record_t *out);
+bool sb_spi_rec_decode(const uint8_t rec[SB_SPI_REC_LEN], sb_spi_record_t *out);
+
+// BLE protocol code (header byte 3) for a record kind.
+uint8_t sb_rec_transport(uint8_t kind);
 
 // Data bytes carried for a CAN record: 0 for RTR, else min(dlc, 8).
 uint8_t sb_can_rec_data_len(const sb_can_record_t *r);
-
-// Encoded size of one CAN record group.
 size_t sb_can_group_len(const sb_can_record_t *r);
 
-// Build one CAN packet: five-byte header (protocol 03), then record TLVs (max 244 bytes):
-//   [03 02 <overflow LE>]            only when overflow_records != 0
-//   then per record: 40 04 <id LE> 41 01 <dlc> [42 n <data>] 43 02 <flags> <st> 44 04 <ts LE>
-// DLC TLV = min(dlc, 8) (contract range 0..8; classic CAN DLC 9..15 means 8 bytes).
-// 0x42 is omitted when the data length is 0 (DLC 0 or RTR).
-// Status byte 1: bit0 = record dropped, bit1 = link_dropped (every group of this frame:
-// "link dropped since previous SB frame").
-// Logical flags: bit0 when the Overflow TLV is present; bit1 when anything was
-// dropped (overflow, link_dropped, or a record's dropped bit).
-// Packet loss sets the FPGA dropped indicator; per-record status and Overflow
-// TLVs retain the details. seq is internal only, not transmitted.
-// Packs as many leading records as fit; *n_packed (required) receives how many.
-// Returns the frame length, or 0 if nothing could be encoded (out_max too small
-// for one group, or n == 0 and no overflow).
-size_t sb_can_encode_frame(uint8_t *out, size_t out_max, uint16_t seq,
+// ---- packet encoders ----
+// Each builds one notification: five-byte header (battery FF; FPGA/MCU error
+// bits for this packet; protocol; length), then as many leading records'
+// groups as fit in out_max (capped at 244). *n_packed (required) receives the
+// number of records consumed. Returns the packet length, or 0 if nothing
+// could be encoded. The caller later ORs in the board/link status snapshot
+// (sb_wire_apply_status).
+//
+// Packet error bits set here:
+//   FPGA 10  a packed record reports prior FPGA loss, or overflow/link_dropped
+//   FPGA 40  capture error in a packed record: CAN error code, UART framing/break/parity
+//   MCU  40  this packet reports overflow or dropped data
+// link_dropped: records were lost on the link since the previous packet; it
+// sets the dropped status bit of every group in this packet.
+// overflow_records (CAN, UART only): dropped-record count for the 03 TLV, 0 = none.
+size_t sb_can_encode_frame(uint8_t *out, size_t out_max,
                            const sb_can_record_t *recs, size_t n,
                            uint16_t overflow_records, bool link_dropped, size_t *n_packed);
 
-// Build one UART packet: five-byte header (protocol 04), then run TLVs (max 244 bytes):
-//   [03 02 <overflow LE>]            only when overflow_records != 0
-//   then per run: 52 01 <chan> 50 04 <baud LE> 54 04 <ts LE of first byte> 51 n <bytes>
-//                 [53 01 <status>]   only when status != 0
-// baud[chan] gives the 0x50 value (0 for a channel >= SB_UART_CHANNELS).
-// A run is consecutive records of one channel; it ends on: channel change, a byte with
-// framing error or break (that byte is the run's last), the next record having its
-// dropped bit (loss before it: it starts a new run with status bit2), a start-to-start
-// gap > (SB_UART_RUN_GAP_BYTES + 1) byte times at that channel's baud, 255 bytes, or the
-// frame being full.
-// Logical flags as for CAN. Returns the frame length (0 if nothing fits / nothing to
-// send); *n_packed receives the records consumed.
-size_t sb_uart_encode_frame(uint8_t *out, size_t out_max, uint16_t seq,
-                            const uint32_t baud[SB_UART_CHANNELS],
+// A UART run is consecutive records of one line; it ends on: line change, a
+// byte with framing error, break or parity error (that byte is the run's
+// last), the next record having its dropped bit (it starts a new run with
+// status bit 2), a start-to-start gap > (SB_UART_RUN_GAP_BYTES + 1) byte
+// times at `baud` (0 = no gap rule), 255 bytes, or the packet being full.
+size_t sb_uart_encode_frame(uint8_t *out, size_t out_max, uint32_t baud,
                             const sb_uart_record_t *recs, size_t n,
-                            uint16_t overflow_records, size_t *n_packed);
+                            uint16_t overflow_records, bool link_dropped, size_t *n_packed);
 
-// Five-byte header followed by sampled digital states (0x02 high, 0x00 low).
-// No rising-edge counts, timestamps, glitch counters or record flags in values.
-// Errors/loss are reported in the header; *n_packed is the consumed record count.
-size_t sb_ctr_encode_frame(uint8_t *out, size_t out_max, uint16_t seq,
-                           const sb_ctr_record_t *recs, size_t n,
+size_t sb_dio_encode_frame(uint8_t *out, size_t out_max,
+                           const sb_dio_record_t *recs, size_t n,
                            bool link_dropped, size_t *n_packed);
+
+size_t sb_i2c_encode_frame(uint8_t *out, size_t out_max,
+                           const sb_i2c_record_t *recs, size_t n,
+                           bool link_dropped, size_t *n_packed);
+
+size_t sb_spi_encode_frame(uint8_t *out, size_t out_max,
+                           const sb_spi_record_t *recs, size_t n,
+                           bool link_dropped, size_t *n_packed);
+
+// Encode the leading records of recs[] that share recs[0].kind (mixed queues
+// produce one packet per kind change). Same contract as the encoders above.
+size_t sb_rec_encode_packet(uint8_t *out, size_t out_max, uint32_t uart_baud,
+                            const sb_rec_t *recs, size_t n,
+                            uint16_t overflow_records, bool link_dropped, size_t *n_packed);

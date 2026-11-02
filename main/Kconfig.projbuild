@@ -16,11 +16,14 @@ endmenu
 menu "SignalBench FPGA SPI Live Bring-up"
 
     config SIGNALBENCH_SPI_LIVE_FPGA
-        bool "Use live FPGA SPI reader for the SPI transport"
+        bool "Use the V5 FPGA link (link v2) as the data source"
         default y
         help
-            When enabled, selecting the SPI transport clocks real data from the
-            FPGA over SPI2 instead of emitting the old synthetic SPI pattern.
+            When enabled, the MCU runs link v2 to the V5 FPGA over SPI2: it
+            writes the app's settings and capture mode into the FPGA
+            registers and forwards the FPGA's records (I2C, SPI, DIO, CAN,
+            UART) as BLE TLV packets. When disabled, the old simulated
+            sources run instead (no FPGA).
 
     config SIGNALBENCH_STREAM_DIAGNOSTICS
         bool "Enable verbose stream diagnostics"
@@ -45,13 +48,12 @@ menu "SignalBench FPGA SPI Live Bring-up"
         int "FPGA SPI clock frequency"
         depends on SIGNALBENCH_SPI_LIVE_FPGA
         range 100000 3000000
-        default 2000000
+        default 3000000
         help
-            The FPGA SPI slave (spi_frame_stream) oversamples SCK at 24 MHz
-            and supports up to 3 MHz. 1 Mbps of payload needs at least about
-            1.1 MHz; 2 MHz gives about 2x headroom. Every frame is CRC-checked
+            The V5 FPGA link slave oversamples SCK at its 24 MHz core clock
+            and supports up to 3 MHz (core / 8). Every frame is CRC-checked
             and resent until acknowledged, so a clock that is too fast shows
-            up as bad_crc in the stats line, not as lost data.
+            up as bad CRC frames in the V5 stats line, not as lost data.
 
     config SIGNALBENCH_FPGA_CORE_CLOCK_HZ
         int "FPGA logic core clock (Hz) - sets the SCK ceiling"
@@ -63,66 +65,8 @@ menu "SignalBench FPGA SPI Live Bring-up"
             MOSI through 2-flop synchronizers, so the build enforces
             SIGNALBENCH_FPGA_SPI_CLOCK_HZ <= core / 8 (24 MHz -> 3 MHz, as
             spi_frame_stream/README.md states). The SignalBench board's
-            oscillator is 12 MHz; a gateware running from it without a PLL
-            needs 12000000 here (SCK <= 1.5 MHz).
-
-    choice SIGNALBENCH_FPGA_PAYLOAD
-        prompt "FPGA link payload format"
-        depends on SIGNALBENCH_SPI_LIVE_FPGA
-        default SIGNALBENCH_FPGA_PAYLOAD_RAW
-        help
-            What the u16 samples of the framed FPGA link carry.
-
-        config SIGNALBENCH_FPGA_PAYLOAD_RAW
-            bool "Raw samples, forwarded as SPI captured values (spi_frame_stream test counter)"
-
-        config SIGNALBENCH_FPGA_PAYLOAD_RECORDS
-            bool "Sniffer records (CAN 20 B + UART 8 B + counter 12 B), decoded into CAN / UART records and DIO values"
-            help
-                validation/battery_can_chain/CONTRACT.md sections 1, 2, 4, 5, 7.
-                Edge-counter records (0xE7 ... 0x7E, P1.10) become digital
-                level samples in protocol 0x02 (DIO). CAN records (0xAA ...
-                0x55) become ID/DLC/data/status/timestamp groups in protocol
-                0x03; UART records (0xC5 ... 0x5A) become channel/baud/timestamp/
-                data/status runs in protocol 0x04. Per-record TLVs are retained
-                so interleaved sniffers remain decodable. Alignment is by marker/length;
-                misaligned
-                input is resynchronised. Loss/errors use the header error
-                bytes. The test-counter check is forced off.
-    endchoice
-
-    config SIGNALBENCH_FPGA_UART0_BAUD
-        int "UART channel 0 baud (RS-232 RX_IN, P1.7) - must match FPGA UART0_BAUD"
-        depends on SIGNALBENCH_FPGA_PAYLOAD_RECORDS
-        range 300 1000000
-        default 9600
-        help
-            Retained for configuration compatibility. The FPGA decodes at its
-            own build-time baud. The current CAN/UART BLE format retains baud
-            and channel metadata; this value labels record runs and controls
-            their gap grouping.
-
-    config SIGNALBENCH_FPGA_UART1_BAUD
-        int "UART channel 1 baud (RS-232 TX_IN, P1.8) - must match FPGA UART1_BAUD"
-        depends on SIGNALBENCH_FPGA_PAYLOAD_RECORDS
-        range 300 1000000
-        default 9600
-
-    config SIGNALBENCH_FPGA_UART2_BAUD
-        int "UART channel 2 baud (RS-485, P1.3/P1.4) - must match FPGA UART2_BAUD"
-        depends on SIGNALBENCH_FPGA_PAYLOAD_RECORDS
-        range 300 1000000
-        default 9600
-
-    config SIGNALBENCH_FPGA_UART3_BAUD
-        int "UART channel 3 baud (Probe UART, P1.9) - must match FPGA UART3_BAUD"
-        depends on SIGNALBENCH_FPGA_PAYLOAD_RECORDS
-        range 300 1000000
-        default 115200
-        help
-            Probe UART, P1.9 (PROBE1 -> U19 -> FPGA pin 32), CONTRACT.md 7.1.
-            Retained for compatibility. The FPGA sets the capture baud; this
-            field labels the channel-3 record runs in the BLE payload.
+            oscillator is 12 MHz; the V5 gateware runs at 24 MHz from the
+            PLL. A gateware without a PLL needs 12000000 here (SCK <= 1.5 MHz).
 
     choice SIGNALBENCH_FPGA_SPI_PIN_PROFILE
         prompt "FPGA SPI pin profile"
@@ -132,7 +76,7 @@ menu "SignalBench FPGA SPI Live Bring-up"
             Select the FPGA SPI pins for the target hardware.
 
         config SIGNALBENCH_FPGA_SPI_PIN_PROFILE_BOARD
-            bool "SignalBench board routing: SCK=10 MOSI=26 MISO=11 CS=27"
+            bool "SignalBench board routing: SCK=10 MOSI=22 MISO=11 CS=27 (GPIO26 unused)"
 
         config SIGNALBENCH_FPGA_SPI_PIN_PROFILE_DEVKIT
             bool "ESP32-H2-DevKitM-1 jumper routing: SCK=10 MOSI=12 MISO=11 CS=22"
@@ -193,24 +137,15 @@ menu "SignalBench FPGA SPI Live Bring-up"
     config SIGNALBENCH_FPGA_SPI_READ_BYTES
         int "Bytes clocked per FPGA SPI read"
         depends on SIGNALBENCH_SPI_LIVE_FPGA
-        range 32 4096
+        range 64 2048
         default 2048
         help
-            Length of each SPI transfer, one FPGA frame per transfer. The
-            reader uses DMA, so transfers above 64 bytes are fine. Must be a
-            multiple of 4 (DMA buffer length). Each frame costs 24 bytes of
-            header and CRC: 2048 gives a 1.98 Mbps ceiling at 2 MHz SCK.
-
-    config SIGNALBENCH_FPGA_SPI_CHECK_COUNTER
-        bool "Check the FPGA test counter"
-        depends on SIGNALBENCH_SPI_LIVE_FPGA
-        default y
-        help
-            spi_frame_stream's fake sensor sends an incrementing 16-bit
-            counter. With this on, the reader checks every sample and counts
-            any gap the FPGA did not report as a buffer-full drop as
-            "unexplained" in the stats line. That number must stay 0.
-            Turn this off when the FPGA sends real data.
+            Length of each link v2 transfer (one control block in, one frame
+            out). The reader uses DMA, so transfers above 64 bytes are fine.
+            Must be a multiple of 4 (DMA buffer length). Each frame costs 35
+            bytes of header and CRC: 2048 gives about 2.9 Mbit/s of records
+            at 3 MHz SCK. At most SB_V5_MAX_READ (2048), the size the MCU
+            record queue is built for.
 
     choice SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT
         prompt "FPGA SPI console output"
@@ -223,10 +158,8 @@ menu "SignalBench FPGA SPI Live Bring-up"
         config SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_DECODED
             bool "Captured-values BLE stream"
             help
-                Clock raw data from the FPGA and wrap each read in a complete
-                SignalBench frame. Preserve all bytes, including 00, FF, CR,
-                LF, and periods. Raw builds forward SET_MODE using a separate
-                one-byte MOSI transfer.
+                Decode FPGA records and send them as BLE TLV packets (normal
+                operation).
 
         config SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX
             bool "Raw SPI RX bytes as hex"

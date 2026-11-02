@@ -1,5 +1,5 @@
 /*
- * signalbench_ble_control_proto.h - SignalBench BLE control channel, protocol v1.
+ * signalbench_ble_control_proto.h - SignalBench BLE control channel, protocol v2 (V5).
  *
  * Spec of record: docs/BLE_CONTROL_PROTOCOL.md. Firmware notes: docs/BLE_CONTROL_FIRMWARE.md.
  *
@@ -18,17 +18,19 @@
 extern "C" {
 #endif
 
-#define SB_CTL_PROTOCOL_VERSION   1u
+#define SB_CTL_PROTOCOL_VERSION   2u    /* 2 = V5: FPGA register commands 08-0E */
 #define SB_CTL_MAX_WRITE_LEN      20u   /* fits the default 23-byte ATT MTU */
 #define SB_CTL_REPLY_HDR_LEN      3u    /* opcode|0x80, request_id, status */
-#define SB_CTL_MAX_REPLY_LEN      (SB_CTL_REPLY_HDR_LEN + 11u) /* GET_STATUS is the largest */
+#define SB_CTL_MAX_REPLY_LEN      (SB_CTL_REPLY_HDR_LEN + 12u) /* GET_CAPTURE_STATUS is the largest */
 #define SB_CTL_REPLY_FLAG         0x80u
 #define SB_CTL_LEGACY_REQUEST_ID  0u
 #define SB_CTL_TRANSPORT_ALL      0xFFu
 #define SB_CTL_TRANSPORT_COUNT    5u    /* 0 I2C, 1 SPI, 2 DIO, 3 CAN, 4 UART */
-#define SB_CTL_UART_CHANNELS      4u
+#define SB_CTL_UART_CHANNELS      4u    /* SET_BAUD / GET_BAUD channel argument range (V5: all map to UART_BAUD) */
+#define SB_CTL_UART_LINES         2u    /* V5: RX and TX of the selected interface */
 #define SB_CTL_BAUD_MIN           300u
-#define SB_CTL_BAUD_MAX           1000000u
+#define SB_CTL_BAUD_MAX           1500000u  /* FPGA limit at 24 MHz; per-interface limits in the controller */
+#define SB_CTL_TRIGGER_MAX_BYTES  4u
 #define SB_CTL_POWER_OFF_CONFIRM  0xA5u
 
 /* Data-stream transport numbers (same as sb_bus_type_t and the TLV 0x01 value). */
@@ -50,6 +52,7 @@ extern "C" {
 #define SB_CTL_CAP_POWER_OFF      0x08u
 #define SB_CTL_CAP_GET_STATUS     0x10u
 #define SB_CTL_CAP_GET_BAUD       0x20u
+#define SB_CTL_CAP_V5_CAPTURE     0x40u  /* V5 FPGA settings/trigger/record ops 08-0E */
 
 typedef enum {
     SB_CTL_OP_GET_INFO      = 0x01,
@@ -59,6 +62,13 @@ typedef enum {
     SB_CTL_OP_GET_BAUD      = 0x05,
     SB_CTL_OP_GET_STATUS    = 0x06,
     SB_CTL_OP_POWER_OFF     = 0x07,
+    SB_CTL_OP_SET_SETTING   = 0x08,
+    SB_CTL_OP_GET_SETTING   = 0x09,
+    SB_CTL_OP_SET_TRIGGER   = 0x0A,
+    SB_CTL_OP_ARM_RECORD    = 0x0B,
+    SB_CTL_OP_STOP          = 0x0C,
+    SB_CTL_OP_GET_CAPTURE_STATUS = 0x0D,
+    SB_CTL_OP_DOWNLOAD      = 0x0E,
 } sb_ctl_opcode_t;
 
 typedef enum {
@@ -87,6 +97,10 @@ typedef struct {
     uint8_t  enable;       /* STREAM_ENABLE: 0 or 1 */
     uint8_t  channel;      /* SET_BAUD / GET_BAUD: 0..3 */
     uint32_t baud;         /* SET_BAUD */
+    uint8_t  setting;      /* SET_SETTING / GET_SETTING: FPGA register address */
+    uint32_t value;        /* SET_SETTING */
+    uint8_t  trig_len;     /* SET_TRIGGER: TRIG_LEN register value */
+    uint32_t trig;         /* SET_TRIGGER: TRIG value (bytes after trig_len, LE, zero-extended) */
 } sb_ctl_cmd_t;
 
 typedef enum {
@@ -114,7 +128,7 @@ typedef struct {
     uint8_t  capabilities;   /* SB_CTL_CAP_* */
     uint8_t  mode;           /* current SET_MODE value, 0xFF = all */
     uint8_t  stream_enabled; /* 0/1 */
-    uint8_t  uart_channels;  /* 4 in the records build, else 0 */
+    uint8_t  uart_channels;  /* 2 (RX, TX) in the V5 FPGA build, else 0 */
     uint16_t fw_build_id;    /* 0 if unknown */
 } sb_ctl_info_t;
 
@@ -130,11 +144,12 @@ typedef enum {
  */
 typedef struct {
     void *ctx;
-    bool  records_build;           /* CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS */
+    bool  records_build;           /* V5 FPGA build (live FPGA link, register control) */
     bool  baud_runtime_supported;  /* the SET_BAUD hook can really change a baud */
     uint16_t fw_build_id;
 
-    /* records build: the BLE forwarding filter (0..4 or 0xFF). */
+    /* V5 build: the wanted FPGA protocol (0..4, 0xFF none). set_filter is
+     * called after a successful SET_MODE (kept for the session state). */
     uint8_t         (*get_filter)(void *ctx);
     void            (*set_filter)(void *ctx, uint8_t transport);
     /* raw build: the active stream source (0..4). */
@@ -153,6 +168,12 @@ typedef struct {
     /* POWER_OFF pre-check: BUSY if a power-off is already pending, else OK + outcome.
      * Must not act: the action happens after the reply (SB_CTL_POST_POWER_OFF). */
     sb_ctl_status_t (*power_off_check)(void *ctx, sb_ctl_poweroff_outcome_t *outcome);
+
+    /* V5 build: execute an FPGA command (02 SET_MODE, 03, 04, 05, 08-0E) through
+     * the register controller (sb_fctl_cmd_begin / _finish) and wait for it.
+     * Fills data[0..*data_len) (cap 12) with reply data on OK. May be NULL in
+     * other builds (those ops then reply NOT_SUPPORTED, SET_MODE uses select_source). */
+    sb_ctl_status_t (*fpga_cmd)(void *ctx, const sb_ctl_cmd_t *cmd, uint8_t *data, size_t *data_len);
 } sb_ctl_platform_t;
 
 /* Parse and validate one write to the Command characteristic. */
@@ -173,24 +194,14 @@ size_t sb_ctl_encode_reply(uint8_t *out, size_t out_cap, uint8_t opcode, uint8_t
                            sb_ctl_status_t status, const uint8_t *data, size_t data_len);
 
 /* Fixed-size reply-data encoders (little-endian). Return bytes written (8 / 11 / 4). */
+/* true for the ops a V5 build routes to plat->fpga_cmd. */
+bool sb_ctl_is_fpga_op(uint8_t opcode);
 size_t sb_ctl_encode_info(uint8_t out[8], const sb_ctl_info_t *info);
 size_t sb_ctl_encode_board_status(uint8_t out[11], const sb_ctl_board_status_t *st);
 size_t sb_ctl_encode_u32(uint8_t out[4], uint32_t v);
 
 /* POWER_OFF outcome from the board state: CHGDISP -> 2, USB known present -> 1, else 0. */
 sb_ctl_poweroff_outcome_t sb_ctl_poweroff_outcome(bool looks_off, bool usb_known_present);
-
-/*
- * SET_MODE forwarding filter, used in the BLE send path of the records build.
- * `frame` is a complete data packet: five-byte battery/error/protocol/length header.
- * Passes everything when filter == 0xFF, and always passes frames that are not
- * data transports (transport >= 5, e.g. the System 0x10 frame). Malformed packets fail closed.
- */
-bool sb_ctl_filter_pass(uint8_t filter, const uint8_t *frame, size_t len);
-
-/* Same rule for a bare transport number: true when filter is 0xFF, transport equals the
- * filter, or transport is not a data transport (>= 5). Used before encoding (records path). */
-bool sb_ctl_transport_forwarded(uint8_t filter, uint8_t transport);
 
 #ifdef __cplusplus
 }

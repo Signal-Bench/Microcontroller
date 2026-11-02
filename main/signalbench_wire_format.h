@@ -7,7 +7,7 @@
 
 // One BLE notification: battery %, FPGA errors, MCU errors, protocol, value length,
 // then value bytes. Length counts only the bytes after the five-byte header.
-// CAN/UART payloads retain record TLVs; other streams carry captured values.
+// Every protocol payload is per-record TLV groups (STATUS_TLV_PACKET_FORMAT.md).
 #define SB_WIRE_PREFIX_LEN 3u
 #define SB_WIRE_PROTOCOL_OFFSET 3u
 #define SB_WIRE_LENGTH_OFFSET 4u
@@ -15,9 +15,10 @@
 #define SB_WIRE_MAX_FRAME_LEN 244u
 #define SB_WIRE_BATTERY_UNKNOWN 0xFFu
 
-#define SB_FPGA_ERROR_SYNC       0x01u
-#define SB_FPGA_ERROR_LENGTH     0x02u
-#define SB_FPGA_ERROR_CRC        0x04u
+// FPGA errors byte, V5 merged assignment (MCU/app spec M9).
+#define SB_FPGA_ERROR_LINK_FRAME 0x01u // bad link frame: sync, length or CRC (was 01 + 02 + 04)
+#define SB_FPGA_ERROR_RATE       0x02u // RATE_ERR: SPI/I2C bus faster than the rate set in the app
+#define SB_FPGA_ERROR_BUS_STUCK  0x04u // BUS_STUCK: line held low >= 10 ms
 #define SB_FPGA_ERROR_CONTROL    0x08u
 #define SB_FPGA_ERROR_DROPPED    0x10u
 #define SB_FPGA_ERROR_LINK_OTHER 0x20u
