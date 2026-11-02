@@ -2,8 +2,9 @@
 
 Every BLE capture notification has the same five-byte header. Length remains
 **one byte**. CAN and UART retain per-record metadata inside the payload so a
-receiver can decode IDs, DLCs, channels and record boundaries. SPI/I2C/DIO use
-their captured-value adapters. The FPGA SPI read/ACK/CRC framing is unchanged.
+receiver can decode each record. V5 uses one TLV group per FPGA record for
+CAN, UART, DIO, I2C and SPI. The FPGA SPI link is link v2 (CRC-16 big-endian,
+register read/write in the control block).
 
 ```text
 [battery %] [FPGA errors] [MCU errors] [protocol] [payload length] [payload...]
@@ -45,8 +46,10 @@ SET_MODE on the single BLE Command characteristic selects a forwarding filter.
 After success, only matching source packets are sent and their real protocol
 code is retained. Filtered records are consumed without blocking capture/ACK.
 A failed command leaves the previous selection unchanged. Disconnect restores
-the no-protocol default. In records builds, explicit SET_MODE `FF` selects ALL,
-which emits actual protocol codes and differs from the initial unknown state.
+the no-protocol default. In the V5 build, SET_MODE `FF` selects no protocol (FPGA `PROTO_SEL` = `FF`).
+The FPGA then decodes nothing. That is different from the initial unknown
+header (protocol `FF` and MCU error `FF`) only in that it is an explicit choice.
+The FPGA sends only the selected protocol, so the MCU does not filter records.
 See [BLE_CONTROL_PROTOCOL.md](BLE_CONTROL_PROTOCOL.md) for commands/replies.
 
 ## CAN payload (`03`)
@@ -59,7 +62,7 @@ Each record starts at ID tag `40`. Repeat these groups within a packet:
 | `41` | 1 | DLC 0-8; classic DLC 9-15 is clamped to eight |
 | `42` | DLC | Captured data; omitted for RTR or DLC zero |
 | `43` | 2 | FPGA flags and loss status |
-| `44` | 4 | Timestamp in CAN bit times, LE32 |
+| `44` | 4 | Timestamp in microseconds, LE32 (resets when a capture starts) |
 
 FPGA flags in `43` byte 0: bit7 IDE, bit6 RTR, bit5 overload, bit4 ACK OK,
 bit3 CRC OK, bits0-2 capture error code. Byte 1: bit0 record dropped, bit1 link
@@ -79,20 +82,22 @@ Length `1D` counts all 29 bytes after the five-byte header; total size is 34.
 
 ## UART payload (`04`)
 
-Each run starts at channel tag `52`. Channel changes, loss, framing/break flags,
-idle gaps or packet limits start a new group:
+Each run starts at line tag `52`. A new group starts when the line changes
+(RX/TX), a byte has a framing, break or parity flag (that byte ends the run;
+`53` describes the last byte), bytes were lost before the run, or the packet
+fills up:
 
 | Tag | Value length | Meaning |
 | --- | --- | --- |
-| `52` | 1 | Channel: 0 RS-232 RX, 1 RS-232 TX, 2 RS-485, 3 probe P1.9 |
+| `52` | 1 | Line: `00` RX, `01` TX |
 | `50` | 4 | Configured baud, LE32 |
 | `54` | 4 | First byte's timestamp in microseconds, LE32 |
-| `51` | variable | Captured bytes for this channel/run |
-| `53` | 1 | Optional status: bit0 framing error, bit1 break, bit2 prior record loss |
+| `51` | variable | Data bits 7:0 for this run |
+| `55` | ceil(n/8) | Optional. Bit k is data bit 8 of byte k. Present only when any bit is set |
+| `53` | 1 | Optional, only when nonzero. Bit0 framing, bit1 break, bit2 prior loss, bit3 parity error |
 
-The optional Overflow TLV is the same as CAN. Interleaved channels stay distinct;
-receivers must not merge bytes from different channels into one serial stream.
-A break carries the received `00` byte plus the break flag.
+The optional Overflow TLV is the same as CAN. RX and TX stay in separate groups.
+A break carries data `00` plus the break flag on that last byte.
 
 Example, 57%, channel 0, 115200 baud, timestamp 10000 us, ASCII `AT`:
 
@@ -100,12 +105,47 @@ Example, 57%, channel 0, 115200 baud, timestamp 10000 us, ASCII `AT`:
 39 00 00 04 13 52 01 00 50 04 00 C2 01 00 54 04 10 27 00 00 51 02 41 54
 ```
 
-## Other payloads
+## DIO payload (`02`)
 
-- SPI `01`: captured sample bytes, no inner tags or SPI settings.
-- I2C `00`: captured data bytes; the compact parser consumes START/address/STOP tokens internally.
-- DIO `02`: sampled states; current P1.10 adapter emits `02` high or `00` low (bit 1).
-- Unknown `FF`: opaque payload; preserve it without attempting record decoding.
+Stream only. Each FPGA record is one 12-byte group. Bit *n* of the levels and
+edge bytes is IDC*n*+1. Bit 1 is IDC2 (the PLL pin) and is always 0; the MCU
+clears it even if a record sets it.
+
+| Tag | Value length | Meaning |
+| --- | --- | --- |
+| `30` | 1 | Levels. Starts the group |
+| `31` | 1 | Edge mask. Which channels changed. `00` is the starting snapshot |
+| `32` | 4 | Timestamp in microseconds, LE32 |
+
+The first record after a start or restart is the snapshot (edge mask 0).
+
+## I2C payload (`00`)
+
+| Tag | Value length | Meaning |
+| --- | --- | --- |
+| `20` | 1 | `(address << 1) \| R/W` (R/W is bit 0, 1 = read). Starts the group |
+| `21` | n | Data bytes. Omitted when n is 0 |
+| `22` | 2 | ACK mask, LE16. Bit 8 is the address ACK. Bit k is data byte k (1 = ACK) |
+| `23` | 1 | Bit6 repeated START, bit5 STOP, bit4 timeout, bit3 prior loss, bit2 CONT |
+| `24` | 4 | Timestamp at START, microseconds, LE32 |
+
+The FPGA record stores data ACKs the other way (bit 7 = data byte 0 … bit 0 =
+data byte 7, bit 8 still the address ACK). The MCU reverses those eight bits
+into the mask above. A transaction longer than 8 data bytes arrives as several
+groups; later groups set CONT.
+
+## SPI payload (`01`)
+
+| Tag | Value length | Meaning |
+| --- | --- | --- |
+| `60` | n | MOSI bytes. Always present and starts the group. n may be 0 |
+| `61` | n | MISO bytes, same count |
+| `62` | 1 | Bit7 CS ended, bit6 CONT, bit3 prior loss |
+| `63` | 4 | Timestamp at CS assert, microseconds, LE32 |
+
+## Unknown protocol
+
+`FF`: opaque payload, or a header-only heartbeat. Preserve it; do not decode TLVs.
 
 Standalone battery/link-statistics test packets are retired; production battery
 and errors travel in the common header. Board monitoring/power control continue.
@@ -119,14 +159,19 @@ FPGA/link errors, not a new FPGA register or a change to the SPI frame header.
 
 | FPGA mask | Meaning |
 | --- | --- |
-| `01` | Bad SPI-link sync |
-| `02` | Invalid SPI-link length |
-| `04` | SPI-link CRC mismatch |
+| `01` | Bad link frame: sync, length or CRC |
+| `02` | RATE_ERR: the SPI or I2C bus is faster than the rate set in the app |
+| `04` | BUS_STUCK: a line held low for at least 10 ms |
 | `08` | Bad control block or rejected acknowledgement |
-| `10` | FPGA dropped samples/records, or a record reports prior FPGA loss |
+| `10` | FPGA dropped samples/records, or a record reports prior loss |
 | `20` | Link resynchronization or unexplained stream discontinuity |
-| `40` | Capture error in this packet: CAN error code, UART framing error or break |
-| `80` | FPGA/link status snapshot unavailable |
+| `40` | Capture error in this packet: CAN error, UART framing, break or parity |
+| `80` | FPGA/link status unavailable (no good frame yet, or eight failed frames in a row) |
+
+`01`, `08` and `20` stay set once seen since boot. `02`, `04` and `40` follow
+the latest frame's capture status, as does `10` when it comes from
+STATUS.DROPPED; `10` is also set when the FPGA drop count is nonzero.
+RESTARTED is not reported: the app caused the restart.
 
 | MCU/app mask | Meaning |
 | --- | --- |
