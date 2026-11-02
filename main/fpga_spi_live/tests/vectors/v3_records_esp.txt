@@ -460,3 +460,39 @@ R e7 00 ff ff ff ff 00 4c 4c 08 ff 7e
 # probe UART break; BLE refuses the first attempt (seq not advanced)
 R c5 d0 00 00 4c 4c 6c 5a
 # esp read
+# esp rejects
+# esp unselected
+# before SET_MODE: UART ch1 'Z' keeps protocol 04, MCU err FF
+R c5 40 5a 00 6a cf c0 5a
+# esp read
+# esp dropped 4
+# esp read
+# esp select 255
+# esp mcu 08
+# esp heartbeat
+# esp mcu 00
+# esp select 1
+# esp dropped 5
+# esp read
+# SPI capture starting mid-CS: no cs_start, CS still low at the end of the read
+R 5b 10 31 13 00 6d dd 00 08 b5
+R 5b 10 32 23 00 6d dd 08 08 b5
+# esp read
+# 30 ms later: CS rises (continuation, cont_prev|cs_end)
+R 5b 50 33 33 00 6e 52 30 08 b5
+# esp read
+# SPI CS assertion still open at the end of the read
+R 5b 90 41 14 00 6f 63 a0 08 b5
+# esp read
+# 30 ms later a new CS fall: empty closing group (cont_prev) before the new segment
+R 5b d0 42 24 00 6f d8 d0 08 b5
+# esp read
+# esp select 0
+# I2C write 0x50 reg 07, transaction still open at the end of the read
+R 1c 94 a0 00 70 ea 40 c1
+R 1c 14 07 00 70 ea 9a c1
+# esp read
+# 30 ms later rSTART R 0x50 5A(NACK) STOP: empty closing group (cont_prev) before the rSTART segment
+R 1c 54 a1 00 71 5f 70 c1
+R 1c 30 5a 00 71 5f ca c1
+# esp read

@@ -151,7 +151,8 @@ static bool v3_decode(const uint8_t *n, size_t len, v3_text_t *t, v3_counts_t *c
             if (ln != (i2c_nbytes + 7u) / 8u) V3_REJECT("I2C ack bitmap length %u for %u bytes", ln, i2c_nbytes);
             v3_put(t, " ack=");
             for (unsigned b = 0; b < i2c_nbytes; b++) v3_put(t, "%c", ((v[b / 8u] >> (b % 8u)) & 1u) ? 'A' : 'N');
-            if (i2c_nbytes == 0u) v3_put(t, "-");
+            // Zero-byte group (STOP-only, or an empty cont_prev closing group): "ack=" stays
+            // empty so a parser still sees the group, e.g. i2c{ts=.. ack= st=cont_prev}.
             break;
         case 0x13: if (ln != 1u) V3_REJECT("I2C status length"); v3_put(t, " st="); v3_flags(t, v[0], k_i2c_st); break;
         // SPI

@@ -24,6 +24,12 @@
 // record data is hidden); one BLE refusal
 // (no seq advance, same records resent); one unknown TLV (0x7E) injected for receivers
 // to skip; and two malformed notifications marked "# expect reject".
+// After the rejects ("# esp rejects"), the contract section 4 clarification cases
+// (2026-11-01): data before SET_MODE with its real protocol byte and MCU err FF; a
+// heartbeat after selection with real MCU bits; overflow-only notifications as protocol
+// FF (nothing selected) and as the selected protocol; empty cont_prev closing groups
+// before an I2C rSTART and an SPI CS fall; an SPI segment that starts mid-CS. Their seq
+// continues after the earlier lines. The generator fails if any of them is missing.
 //
 // Checks (--check and on every write): every N line except the rejects decodes; every
 // reject is rejected; the decoded totals (CAN groups, UART bytes, DIO samples, counter
@@ -48,7 +54,10 @@
 #define OUT_CAP          (4u * 1024u * 1024u)
 #define BATTERY_PCT      85u
 
-typedef enum { EV_REC, EV_READ, EV_DROPPED, EV_BAUD, EV_SPI_CFG, EV_REFUSE } ev_kind_t;
+typedef enum {
+    EV_REC, EV_READ, EV_DROPPED, EV_BAUD, EV_SPI_CFG, EV_REFUSE,
+    EV_REJECTS, EV_UNSELECTED, EV_SELECT, EV_MCU, EV_HEARTBEAT,
+} ev_kind_t;
 
 typedef struct {
     ev_kind_t kind;
@@ -67,6 +76,11 @@ static struct {
     uint16_t seq;
     uint32_t baud[4];
     uint8_t spi_cfg;
+    bool received;               // a SET_MODE succeeded (else MCU err FF, all forwarded)
+    uint8_t selected;            // SET_MODE transport, 0xFF = all
+    uint8_t mcu;                 // current MCU error bits (send-path status)
+    bool rejects_done;
+    unsigned cases;              // section 4 clarification cases written (see the notes)
     bool refuse_next;
     bool unknown_done;
     bool gap_done;
@@ -111,6 +125,41 @@ static void write_n(const uint8_t *p, size_t len)
     out("\n");
 }
 
+// Section 4 clarification cases (written after the rejects), checked to be present.
+enum {
+    CASE_DATA_UNSELECTED = 1u << 0,   // data, real protocol byte, MCU err FF
+    CASE_HB_SELECTED     = 1u << 1,   // heartbeat after selection, real MCU bits
+    CASE_OVF_ONLY_FF     = 1u << 2,   // overflow-only, protocol FF
+    CASE_OVF_ONLY_PROTO  = 1u << 3,   // overflow-only, selected protocol
+    CASE_I2C_CLOSE       = 1u << 4,   // empty I2C cont_prev group, then an rSTART group
+    CASE_SPI_CLOSE       = 1u << 5,   // empty SPI cont_prev group, then a cs_start group
+    CASE_SPI_MID_CS      = 1u << 6,   // SPI cont_next group without cs_start
+    CASE_ALL             = 0x7Fu,
+};
+
+static void classify(const uint8_t *p, size_t len)
+{
+    const uint8_t proto = p[SB_WIRE_PROTOCOL_OFFSET], mcu = p[SB_WIRE_MCU_ERR_OFFSET];
+    if (proto == 0xFFu && len == SB_WIRE_HEADER_LEN && mcu != 0xFFu) G.cases |= CASE_HB_SELECTED;
+    if (len == SB_WIRE_HEADER_LEN + 4u && p[7] == 0x03u) G.cases |= (proto == 0xFFu) ? CASE_OVF_ONLY_FF : CASE_OVF_ONLY_PROTO;
+    if (proto != 0xFFu && len > SB_WIRE_HEADER_LEN && mcu == 0xFFu) G.cases |= CASE_DATA_UNSELECTED;
+    int prev_close = 0;   // 1 = the previous group was an empty I2C / SPI cont_prev closing group
+    size_t nbytes = 0;
+    for (size_t i = SB_WIRE_HEADER_LEN; i + 2u <= len; i += 2u + p[i + 1u]) {
+        const uint8_t ty = p[i], v = (p[i + 1u] > 0u) ? p[i + 2u] : 0u;
+        if (ty == 0x14u || ty == 0x23u) nbytes = 0;
+        if (ty == 0x10u || ty == 0x11u || ty == 0x20u) nbytes += (ty == 0x10u) ? 1u : p[i + 1u];
+        if (ty == 0x13u) {
+            if (prev_close && (v & 0x02u) != 0u) G.cases |= CASE_I2C_CLOSE;
+            prev_close = (v == 0x80u && nbytes == 0u);
+        } else if (ty == 0x22u) {
+            if (prev_close && (v & 0x04u) != 0u) G.cases |= CASE_SPI_CLOSE;
+            if ((v & 0x10u) != 0u && (v & 0x84u) == 0u) G.cases |= CASE_SPI_MID_CS;
+            prev_close = ((v & 0xFCu) == 0x80u && nbytes == 0u);
+        }
+    }
+}
+
 // Write one accepted notification with its decoded meaning.
 static void emit_line(const uint8_t *p, size_t len, const char *extra)
 {
@@ -123,6 +172,7 @@ static void emit_line(const uint8_t *p, size_t len, const char *extra)
         G.bad++;
     }
     add_counts(&c);
+    if (G.rejects_done) classify(p, len);
     out("# expect %s%s\n", text, extra != NULL ? extra : "");
     write_n(p, len);
     memcpy(G.last, p, len);
@@ -164,10 +214,10 @@ static bool io_tx(void *ctx, const uint8_t *pkt, size_t len)
 {
     (void)ctx;
     uint8_t packet[SB_WIRE_MAX_FRAME_LEN];
-    const sb_wire_status_t status = {.battery_pct = BATTERY_PCT, .fpga_errors = 0, .mcu_errors = 0};
+    const sb_wire_status_t status = {.battery_pct = BATTERY_PCT, .fpga_errors = 0, .mcu_errors = G.mcu};
     if (len > sizeof(packet)) return false;
     memcpy(packet, pkt, len);
-    if (!sb_wire_prepare_notification(packet, len, true, &status)) {
+    if (!sb_wire_prepare_notification(packet, len, G.received, &status)) {
         fprintf(stderr, "prepare_notification refused a pipeline notification\n");
         G.bad++;
         return false;
@@ -187,13 +237,19 @@ static bool io_tx(void *ctx, const uint8_t *pkt, size_t len)
 
 static bool io_ready(void *ctx) { (void)ctx; return true; }
 static size_t io_max_len(void *ctx) { (void)ctx; return SB_WIRE_MAX_FRAME_LEN; }
-static bool io_forwarded(void *ctx, uint8_t protocol) { (void)ctx; (void)protocol; return true; }   // SET_MODE 0xFF
+// The firmware's sb_ble_control_transport_forwarded() / sb_ble_control_get_protocol().
+static bool io_forwarded(void *ctx, uint8_t protocol)
+{
+    (void)ctx;
+    return !G.received || G.selected == 0xFFu || G.selected == protocol;
+}
+static uint8_t io_selected(void *ctx) { (void)ctx; return G.received ? G.selected : 0xFFu; }
 
 static void pipe_send(uint32_t now_ms)
 {
     const sb_rec_pipe_io_t io = {
         .tx = io_tx, .ready = io_ready, .max_len = io_max_len, .forwarded = io_forwarded,
-        .baud = G.baud, .spi_mode = (uint8_t)(G.spi_cfg & 0x03u),
+        .selected = io_selected, .baud = G.baud, .spi_mode = (uint8_t)(G.spi_cfg & 0x03u),
     };
     for (unsigned tries = 0; !sb_rec_pipe_send(&s_pipe, now_ms, &io); tries++) {
         if (tries > 4u) {
@@ -265,6 +321,16 @@ static int load(const char *path)
             e->kind = EV_SPI_CFG; e->v = v;
         } else if (strncmp(line, "# esp refuse", 12) == 0) {
             e->kind = EV_REFUSE;
+        } else if (strncmp(line, "# esp rejects", 13) == 0) {
+            e->kind = EV_REJECTS;
+        } else if (strncmp(line, "# esp unselected", 16) == 0) {
+            e->kind = EV_UNSELECTED;
+        } else if (sscanf(line, "# esp select %u", &v) == 1 && (v <= 4u || v == 255u)) {
+            e->kind = EV_SELECT; e->v = v;
+        } else if (sscanf(line, "# esp mcu %x", &v) == 1 && v <= 0xFEu) {
+            e->kind = EV_MCU; e->v = v;
+        } else if (strncmp(line, "# esp heartbeat", 15) == 0) {
+            e->kind = EV_HEARTBEAT;
         } else {
             continue;
         }
@@ -295,6 +361,30 @@ static int load(const char *path)
         s_ev[s_nev++] = (event_t){.kind = EV_READ};
     }
     return 0;
+}
+
+// Two malformed notifications: receivers must reject both. They reuse the last accepted
+// notification and the next (unadvanced) seq.
+static void write_rejects(void)
+{
+    G.rejects_done = true;
+    uint8_t m[SB_WIRE_MAX_FRAME_LEN];
+    char why[160];
+    memcpy(m, G.last, G.last_len);
+    sb_wire_stamp_seq(m, G.seq);
+    m[SB_WIRE_LENGTH_OFFSET] = (uint8_t)(m[SB_WIRE_LENGTH_OFFSET] + 1u);
+    if (v3_decode(m, G.last_len, NULL, NULL, why, sizeof(why))) G.bad++;
+    out("# note: malformed copy of the previous notification: len byte one too large\n");
+    out("# expect reject: %s (FSR-APP-002)\n", why);
+    write_n(m, G.last_len);
+
+    static const uint8_t overrun[] = {0x00, 0x00, BATTERY_PCT, 0x00, 0x00, 0x04, 0x05, 0x52, 0x01, 0x03, 0x51, 0x05};
+    memcpy(m, overrun, sizeof(overrun));
+    sb_wire_stamp_seq(m, G.seq);
+    if (v3_decode(m, sizeof(overrun), NULL, NULL, why, sizeof(why))) G.bad++;
+    out("# note: malformed UART notification: TLV 51 claims 5 bytes, none remain\n");
+    out("# expect reject: %s (FSR-APP-002)\n", why);
+    write_n(m, sizeof(overrun));
 }
 
 static int generate(const char *records_path)
@@ -329,6 +419,9 @@ static int generate(const char *records_path)
         }
     }
     out("# note: SET_MODE 0xFF: all protocols selected and forwarded\n");
+    G.received = true;
+    G.selected = 0xFFu;
+    bool clarified = false;
 
     size_t start = 0;
     for (size_t i = 0; i < s_nev; i++) {
@@ -338,6 +431,42 @@ static int generate(const char *records_path)
         case EV_BAUD:    G.baud[e->a] = e->v; out("# note: FPGA confirmed UART ch%u = %u baud (SET_BAUD)\n", e->a, e->v); break;
         case EV_SPI_CFG: G.spi_cfg = (uint8_t)e->v; out("# note: FPGA confirmed spi_cfg %u (SET_SPI_CFG)\n", e->v); break;
         case EV_REFUSE:  G.refuse_next = true; break;
+        case EV_REJECTS:
+            pipe_send(last_ms + 1000u);               // idle: flush every open segment
+            if (sb_rec_pipe_queued(&s_pipe) != 0u || sb_rec_pipe_pending(&s_pipe) != 0u) G.bad++;
+            last_ms += 1000u;
+            write_rejects();
+            out("# note: contract section 4 clarification cases (2026-11-01) follow; seq continues\n");
+            clarified = true;
+            break;
+        case EV_UNSELECTED:
+            G.received = false;
+            G.selected = 0xFFu;
+            out("# note: no protocol selected (as after a new connection; seq continues so the file stays one\n"
+                "# note: tracker run): data keeps its real protocol byte, MCU err FF\n");
+            break;
+        case EV_SELECT:
+            G.received = true;
+            G.selected = (uint8_t)e->v;
+            if (e->v == 255u) out("# note: SET_MODE 0xFF: all protocols selected and forwarded\n");
+            else out("# note: SET_MODE %u: only protocol %02X forwarded; overflow-only notifications use it\n", e->v, e->v);
+            break;
+        case EV_MCU:
+            G.mcu = (uint8_t)e->v;
+            out("# note: send-path MCU error bits now %02X\n", e->v);
+            break;
+        case EV_HEARTBEAT: {
+            uint8_t hb[SB_WIRE_HEADER_LEN];
+            const sb_wire_status_t st = {.battery_pct = BATTERY_PCT, .mcu_errors = G.mcu};
+            out("# note: nothing sent for ~1 s: heartbeat (protocol FF, len 0)%s\n",
+                G.received ? ", selected: real MCU bits" : ", nothing selected: MCU err FF");
+            if (!sb_wire_write_header(hb, sizeof(hb), SB_BUS_NONE, 0) ||
+                !sb_wire_prepare_notification(hb, sizeof(hb), G.received, &st) ||
+                !sb_wire_send_with_seq(hb, sizeof(hb), &G.seq, stack_tx, NULL)) {
+                G.bad++;
+            }
+            break;
+        }
         case EV_REC:     break;
         case EV_READ: {
             size_t n = 0;
@@ -383,28 +512,13 @@ static int generate(const char *records_path)
         default: break;
         }
     }
-    pipe_send(last_ms + 1000u);                       // idle: flush every open segment
+    // Final idle: flush every open segment.
+    pipe_send(last_ms + 1000u);
     if (sb_rec_pipe_queued(&s_pipe) != 0u || sb_rec_pipe_pending(&s_pipe) != 0u) G.bad++;
-
-    // Two malformed notifications after the stream: receivers must reject both.
-    {
-        uint8_t m[SB_WIRE_MAX_FRAME_LEN];
-        char why[160];
-        memcpy(m, G.last, G.last_len);
-        sb_wire_stamp_seq(m, G.seq);
-        m[SB_WIRE_LENGTH_OFFSET] = (uint8_t)(m[SB_WIRE_LENGTH_OFFSET] + 1u);
-        if (v3_decode(m, G.last_len, NULL, NULL, why, sizeof(why))) G.bad++;
-        out("# note: malformed copy of the previous notification: len byte one too large\n");
-        out("# expect reject: %s (FSR-APP-002)\n", why);
-        write_n(m, G.last_len);
-
-        static const uint8_t overrun[] = {0x00, 0x00, BATTERY_PCT, 0x00, 0x00, 0x04, 0x05, 0x52, 0x01, 0x03, 0x51, 0x05};
-        memcpy(m, overrun, sizeof(overrun));
-        sb_wire_stamp_seq(m, G.seq);
-        if (v3_decode(m, sizeof(overrun), NULL, NULL, why, sizeof(why))) G.bad++;
-        out("# note: malformed UART notification: TLV 51 claims 5 bytes, none remain\n");
-        out("# expect reject: %s (FSR-APP-002)\n", why);
-        write_n(m, sizeof(overrun));
+    if (!G.rejects_done) write_rejects();
+    if (clarified && G.cases != CASE_ALL) {
+        fprintf(stderr, "section 4 clarification cases missing: have %02X of %02X\n", G.cases, (unsigned)CASE_ALL);
+        G.bad++;
     }
 
     // Round trip: everything the records carried reached the notifications exactly once.
@@ -455,8 +569,10 @@ int main(int argc, char **argv)
             fprintf(stderr, "FAIL: %s differs from the regenerated vectors (run `make vectors`)\n", out_path);
             return 1;
         }
-        printf("PASS: %s matches the pipeline output (%u notifications incl. heartbeat; seq gap, refusal, unknown TLV, 2 rejects)\n",
-               out_path, G.written);
+        printf("PASS: %s matches the pipeline output (%u notifications incl. heartbeat; seq gap, refusal, unknown TLV, 2 rejects%s)\n",
+               out_path, G.written, G.rejects_done && G.cases == CASE_ALL ?
+               "; section 4 cases: data before SET_MODE, selected heartbeat, overflow-only FF + protocol, "
+               "I2C/SPI closing groups, SPI mid-CS" : "");
         return 0;
     }
     FILE *f = fopen(out_path, "w");

@@ -10,6 +10,12 @@ ESP-side simulation in gen_v3_notifications (the FPGA testbench file has none):
   # esp baud <ch> <b>    the FPGA confirmed baud <b> on UART channel <ch>
   # esp spi_cfg <n>      the FPGA confirmed spi_cfg <n> (bit0 CPHA, bit1 CPOL, bit2 LSB-first)
   # esp refuse           the next notification is refused once by BLE (seq must not advance)
+  # esp rejects          write the two malformed notifications here (default: at the end)
+  # esp unselected       no protocol selected (as after a new connection): MCU err FF,
+                         everything forwarded; seq continues (one tracker run per file)
+  # esp select <n>       SET_MODE n succeeded (0..4, 255 = all): filter + selection
+  # esp mcu <hex>        current MCU error bits applied by the send path
+  # esp heartbeat        nothing went out for ~1 s: send the heartbeat now
 Run: python3 mk_v3_records_esp.py > v3_records_esp.txt
 """
 
@@ -162,6 +168,50 @@ rec(uart(0, 0x42, 5000087))
 rec(ctr(False, 0xFFFFFFFF, 5000200, 255))
 esp("refuse")
 rec(uart(3, 0x00, 5000300, brk=True), "probe UART break; BLE refuses the first attempt (seq not advanced)")
+esp("read")
+
+# --- after the two rejects: contract section 4 clarification cases (2026-11-01) -------
+esp("rejects")
+
+# Data before SET_MODE keeps its real protocol byte; MCU err FF marks "nothing selected".
+esp("unselected")
+rec(uart(1, 0x5A, 7000000), "before SET_MODE: UART ch1 'Z' keeps protocol 04, MCU err FF")
+esp("read")
+# FPGA drops with no record to carry them, nothing selected: overflow-only, protocol FF.
+esp("dropped 4")
+esp("read")
+# SET_MODE 0xFF, then a quiet bus: the heartbeat carries the real MCU bits (08 BLE here).
+esp("select 255")
+esp("mcu 08")
+esp("heartbeat")
+esp("mcu 00")
+# SPI selected; FPGA drops with no record: overflow-only notification as protocol 01.
+esp("select 1")
+esp("dropped 5")
+esp("read")
+# SPI capture starts mid-CS (no cs_start): idle flush = cont_next, CS rise = cont_prev.
+t = 7200000
+rec(spi(S_VALID, 0x31, 0x13, t), "SPI capture starting mid-CS: no cs_start, CS still low at the end of the read")
+rec(spi(S_VALID, 0x32, 0x23, t + 8))
+esp("read")
+rec(spi(S_VALID | CS_END, 0x33, 0x33, t + 30000), "30 ms later: CS rises (continuation, cont_prev|cs_end)")
+esp("read")
+# Open CS assertion idle-flushed (cont_next), then a new CS fall: empty SPI closing group.
+t = 7300000
+rec(spi(CS_START | S_VALID, 0x41, 0x14, t), "SPI CS assertion still open at the end of the read")
+esp("read")
+rec(spi(CS_START | CS_END | S_VALID, 0x42, 0x24, t + 30000),
+    "30 ms later a new CS fall: empty closing group (cont_prev) before the new segment")
+esp("read")
+# I2C selected: open write idle-flushed (cont_next), then rSTART: empty I2C closing group.
+esp("select 0")
+t = 7400000
+rec(i2c(START | VALID | ACK, 0xA0, t), "I2C write 0x50 reg 07, transaction still open at the end of the read")
+rec(i2c(VALID | ACK, 0x07, t + 90))
+esp("read")
+rec(i2c(RSTART | VALID | ACK, 0xA1, t + 30000),
+    "30 ms later rSTART R 0x50 5A(NACK) STOP: empty closing group (cont_prev) before the rSTART segment")
+rec(i2c(VALID | STOP, 0x5A, t + 30090))
 esp("read")
 
 sys.stdout.write("\n".join(out) + "\n")

@@ -50,4 +50,33 @@ N 11 00 55 00 00 02 0d 31 0a 00 ff ff ff ff ff 08 4c 4c 00
 # note: malformed UART notification: TLV 51 claims 5 bytes, none remain
 # expect reject: TLV 0x51 at offset 10 overruns len (FSR-APP-002)
 N 11 00 55 00 00 04 05 52 01 03 51 05
-# totals: notifications=16 (+1 withheld heartbeat, +2 rejects) can=3 uart_bytes=7 dio=5 counter=2 i2c_bytes=251 i2c_groups=11 spi_bytes=157 spi_groups=5 overflow=3 unknown_tlv=1
+# note: contract section 4 clarification cases (2026-11-01) follow; seq continues
+# note: no protocol selected (as after a new connection; seq continues so the file stays one
+# note: tracker run): data keeps its real protocol byte, MCU err FF
+# expect seq=17 batt=85% fpga_err=00 mcu_err=FF proto=UART len=18 | uart{ch=1 baud=9600 ts=7000000 data=5A}
+N 11 00 55 00 ff 04 12 52 01 01 50 04 80 25 00 00 54 04 c0 cf 6a 00 51 01 5a
+# expect seq=18 batt=85% fpga_err=10 mcu_err=FF proto=none len=4 | overflow=4
+N 12 00 55 10 ff ff 04 03 02 04 00
+# note: SET_MODE 0xFF: all protocols selected and forwarded
+# note: send-path MCU error bits now 08
+# note: nothing sent for ~1 s: heartbeat (protocol FF, len 0), selected: real MCU bits
+# expect seq=19 batt=85% fpga_err=00 mcu_err=08 proto=none len=0 | heartbeat
+N 13 00 55 00 08 ff 00
+# note: send-path MCU error bits now 00
+# note: SET_MODE 1: only protocol 01 forwarded; overflow-only notifications use it
+# expect seq=20 batt=85% fpga_err=10 mcu_err=40 proto=SPI len=4 | overflow=5
+N 14 00 55 10 40 01 04 03 02 05 00
+# expect seq=21 batt=85% fpga_err=00 mcu_err=00 proto=SPI len=17 | spi{ts=7200000 mosi=31 32 miso=13 23 mode=3 st=cont_next}
+N 15 00 55 00 00 01 11 23 04 00 dd 6d 00 20 02 31 32 21 02 13 23 22 01 13
+# expect seq=22 batt=85% fpga_err=00 mcu_err=00 proto=SPI len=15 | spi{ts=7230000 mosi=33 miso=33 mode=3 st=cs_end|cont_prev}
+N 16 00 55 00 00 01 0f 23 04 30 52 6e 00 20 01 33 21 01 33 22 01 8b
+# expect seq=23 batt=85% fpga_err=00 mcu_err=00 proto=SPI len=15 | spi{ts=7300000 mosi=41 miso=14 mode=3 st=cs_start|cont_next}
+N 17 00 55 00 00 01 0f 23 04 a0 63 6f 00 20 01 41 21 01 14 22 01 17
+# expect seq=24 batt=85% fpga_err=00 mcu_err=00 proto=SPI len=28 | spi{ts=7330000 mosi= miso= mode=3 st=cont_prev} spi{ts=7330000 mosi=42 miso=24 mode=3 st=cs_start|cs_end}
+N 18 00 55 00 00 01 1c 23 04 d0 d8 6f 00 20 00 21 00 22 01 83 23 04 d0 d8 6f 00 20 01 42 21 01 24 22 01 0f
+# note: SET_MODE 0: only protocol 00 forwarded; overflow-only notifications use it
+# expect seq=25 batt=85% fpga_err=10 mcu_err=40 proto=I2C len=18 | i2c{ts=7400000 addr=0x50W data=07 ack=AA st=start|cont_next}
+N 19 00 55 10 40 00 12 14 04 40 ea 70 00 10 01 a0 11 01 07 12 01 03 13 01 11
+# expect seq=26 batt=85% fpga_err=00 mcu_err=00 proto=I2C len=29 | i2c{ts=7430000 ack= st=cont_prev} i2c{ts=7430000 addr=0x50R data=5A ack=AN st=rstart|stop}
+N 1a 00 55 00 00 00 1d 14 04 70 5f 71 00 12 00 13 01 80 14 04 70 5f 71 00 10 01 a1 11 01 5a 12 01 01 13 01 06
+# totals: notifications=26 (+1 withheld heartbeat, +2 rejects) can=3 uart_bytes=8 dio=5 counter=2 i2c_bytes=255 i2c_groups=14 spi_bytes=162 spi_groups=10 overflow=12 unknown_tlv=1
