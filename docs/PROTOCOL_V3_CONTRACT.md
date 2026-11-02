@@ -106,7 +106,12 @@ C3 | gen u8 | probe_mode u8 | spi_cfg u8 | div0 u16 LE | div1 u16 LE | div2 u16 
   20 LINK_OTHER, 40 CAPTURE, 80 UNKNOWN.
 - `MCU err` bits: 01 SPI, 02 RECORDS, 04 DROPPED, 08 BLE, 10 GAUGE, 20 BOARD, 40 FRAME_LOSS;
   `FF` = no protocol selected (whole-byte sentinel).
-- `protocol`: 00 I2C, 01 SPI, 02 DIO, 03 CAN, 04 UART, FF none. Heartbeat = protocol `FF`, len 0, ~1 s.
+- `protocol`: 00 I2C, 01 SPI, 02 DIO, 03 CAN, 04 UART, FF none. **Data notifications always carry
+  their real protocol byte**, also before any SET_MODE (no-selection is signalled only by MCU err `FF`).
+- Heartbeat = protocol `FF`, len 0. Sent whenever no other notification went out for ~1 s,
+  **whether or not a protocol is selected**, so battery % and error bits stay current on a quiet bus.
+  Its MCU err byte is `FF` only while nothing is selected, otherwise the current MCU error bits.
+  (Clarified 2026-11-01.)
 - TLV = `type u8, length u8, value`. **Receivers skip unknown types** (FSR-APP-001) and reject a
   notification whose TLVs overrun `len` or whose `len` ≠ notification length − 7 (FSR-APP-002).
 - `03 02 <u16 LE>` Overflow (records lost before framing), first TLV when nonzero, any protocol.
