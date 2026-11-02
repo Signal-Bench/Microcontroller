@@ -112,6 +112,12 @@ C3 | gen u8 | probe_mode u8 | spi_cfg u8 | div0 u16 LE | div1 u16 LE | div2 u16 
   **whether or not a protocol is selected**, so battery % and error bits stay current on a quiet bus.
   Its MCU err byte is `FF` only while nothing is selected, otherwise the current MCU error bits.
   (Clarified 2026-11-01.)
+- **Overflow-only notification:** when records were dropped and nothing else carries the count, the ESP
+  sends header + `03 02 <u16>` only, with the selected protocol, or protocol `FF` when nothing / all is
+  selected. Receivers must read TLV 03 from a protocol-`FF` notification (heartbeat = `FF` with len 0 only).
+- **Closing group:** if a segment ended with `cont_next` and the transaction then restarts (START, rSTART,
+  CS fall), the ESP first sends an empty group carrying only `cont_prev`:
+  I2C `14 04 ts 12 00 13 01 80`; SPI `23 04 ts 20 00 21 00 22 01 <80|mode>`. Zero-byte groups are valid.
 - TLV = `type u8, length u8, value`. **Receivers skip unknown types** (FSR-APP-001) and reject a
   notification whose TLVs overrun `len` or whose `len` ≠ notification length − 7 (FSR-APP-002).
 - `03 02 <u16 LE>` Overflow (records lost before framing), first TLV when nonzero, any protocol.
