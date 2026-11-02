@@ -1,5 +1,6 @@
 /*
- * signalbench_ble_control_proto.c - BLE control channel v1: parse, dispatch, encode.
+ * signalbench_ble_control_proto.c - BLE control channel: parse, dispatch, encode
+ * (protocol v3 command set).
  *
  * Spec of record: docs/BLE_CONTROL_PROTOCOL.md. Pure C, no ESP-IDF includes, no
  * dynamic memory, no recursion. Host test: main/ble_control_tests/.
@@ -18,7 +19,6 @@
 #include "signalbench_wire_format.h"
 
 #define SB_CTL_INFO_LEN    8u
-#define SB_CTL_STATUS_LEN  11u
 #define SB_CTL_BAUD_LEN    4u
 #define SB_CTL_HDR_LEN     2u   /* opcode, request_id */
 
@@ -38,6 +38,7 @@ static int arg_len(uint8_t opcode)
     case SB_CTL_OP_GET_BAUD:      return 1;
     case SB_CTL_OP_GET_STATUS:    return 0;
     case SB_CTL_OP_POWER_OFF:     return 1;
+    case SB_CTL_OP_SET_SPI_CFG:   return 1;
     default:                      return -1;
     }
 }
@@ -51,6 +52,15 @@ static void wr_u16le(uint8_t *p, uint16_t v)
 {
     p[0] = (uint8_t)(v & 0xFFu);
     p[1] = (uint8_t)(v >> 8);
+}
+
+bool sb_ctl_baud_divisor_ok(uint32_t baud)
+{
+    if (baud == 0u) {
+        return false;
+    }
+    const uint64_t div = ((uint64_t)SB_CTL_FPGA_CLK_HZ + (uint64_t)(baud / 2u)) / (uint64_t)baud;
+    return (div >= SB_CTL_DIV_MIN) && (div <= SB_CTL_DIV_MAX);
 }
 
 static bool transport_valid(uint8_t t)
@@ -122,10 +132,15 @@ sb_ctl_parse_result_t sb_ctl_parse(const uint8_t *buf, size_t len, sb_ctl_cmd_t 
     case SB_CTL_OP_SET_BAUD:
         cmd->channel = a[0];
         cmd->baud = rd_u32le(&a[1]);
-        if ((cmd->channel >= SB_CTL_UART_CHANNELS) ||
-            (cmd->baud < SB_CTL_BAUD_MIN) || (cmd->baud > SB_CTL_BAUD_MAX)) {
+        if ((cmd->channel >= SB_CTL_UART_CHANNELS) || !sb_ctl_baud_divisor_ok(cmd->baud)) {
             return SB_CTL_PARSE_ERROR;
         }
+        break;
+    case SB_CTL_OP_SET_SPI_CFG:
+        if ((a[0] & (uint8_t)~SB_CTL_SPI_CFG_MASK) != 0u) {
+            return SB_CTL_PARSE_ERROR;
+        }
+        cmd->spi_cfg = a[0];
         break;
     case SB_CTL_OP_GET_BAUD:
         if (a[0] >= SB_CTL_UART_CHANNELS) {
@@ -180,7 +195,7 @@ size_t sb_ctl_encode_info(uint8_t out[8], const sb_ctl_info_t *info)
     return SB_CTL_INFO_LEN;
 }
 
-size_t sb_ctl_encode_board_status(uint8_t out[11], const sb_ctl_board_status_t *st)
+size_t sb_ctl_encode_board_status(uint8_t out[SB_CTL_STATUS_LEN], const sb_ctl_board_status_t *st)
 {
     if ((out == NULL) || (st == NULL)) {
         return 0u;
@@ -194,6 +209,8 @@ size_t sb_ctl_encode_board_status(uint8_t out[11], const sb_ctl_board_status_t *
     out[8] = st->charge_full;
     out[9] = st->fpga_errors;
     out[10] = st->mcu_errors;
+    out[11] = st->cfg_gen;
+    out[12] = st->probe_mode_confirmed;
     return SB_CTL_STATUS_LEN;
 }
 
@@ -239,7 +256,8 @@ static bool platform_complete(const sb_ctl_platform_t *p)
     return (p != NULL) && (p->get_filter != NULL) && (p->set_filter != NULL) &&
            (p->get_active_source != NULL) && (p->select_source != NULL) &&
            (p->get_stream_enabled != NULL) && (p->set_stream_enabled != NULL) &&
-           (p->set_uart_baud != NULL) && (p->get_uart_baud != NULL) &&
+           (p->set_probe_mode != NULL) && (p->set_uart_baud != NULL) &&
+           (p->get_uart_baud != NULL) && (p->set_spi_cfg != NULL) &&
            (p->get_board_status != NULL) && (p->power_off_check != NULL);
 }
 
@@ -247,10 +265,12 @@ static bool platform_complete(const sb_ctl_platform_t *p)
 static sb_ctl_status_t do_set_mode(const sb_ctl_platform_t *p, uint8_t transport)
 {
     if (p->records_build) {
-        /* All sniffers always run on the FPGA: SET_MODE only filters what BLE forwards.
-         * Never switch the stream source here - that would stop the live FPGA reader. */
-        if ((transport == SB_CTL_TRANSPORT_I2C) || (transport == SB_CTL_TRANSPORT_SPI)) {
-            return SB_CTL_ST_NOT_SUPPORTED;   /* no such sniffer in this gateware */
+        /* CAN and the RS-232/RS-485 UARTs always run on the FPGA; SET_MODE filters what
+         * BLE forwards and selects the probe_mode of the 8 probes (protocol v3). Never
+         * switch the stream source here - that would stop the live FPGA reader. */
+        const sb_ctl_status_t st = p->set_probe_mode(p->ctx, transport);
+        if (st != SB_CTL_ST_OK) {
+            return st;
         }
         p->set_filter(p->ctx, transport);
         return SB_CTL_ST_OK;
@@ -305,7 +325,7 @@ size_t sb_ctl_dispatch(const uint8_t *buf, size_t len, const sb_ctl_platform_t *
             info.capabilities |= SB_CTL_CAP_SET_BAUD;
         }
         if (plat->records_build) {
-            info.capabilities |= SB_CTL_CAP_GET_BAUD;
+            info.capabilities |= (uint8_t)(SB_CTL_CAP_GET_BAUD | SB_CTL_CAP_SET_SPI_CFG);
         }
         data_len = sb_ctl_encode_info(data, &info);
         st = SB_CTL_ST_OK;
@@ -338,6 +358,9 @@ size_t sb_ctl_dispatch(const uint8_t *buf, size_t len, const sb_ctl_platform_t *
         }
         break;
     }
+    case SB_CTL_OP_SET_SPI_CFG:
+        st = plat->records_build ? plat->set_spi_cfg(plat->ctx, cmd.spi_cfg) : SB_CTL_ST_NOT_SUPPORTED;
+        break;
     case SB_CTL_OP_POWER_OFF: {
         sb_ctl_poweroff_outcome_t outcome = SB_CTL_POWEROFF_OFF_NOW;
         st = plat->power_off_check(plat->ctx, &outcome);

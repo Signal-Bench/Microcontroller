@@ -37,8 +37,8 @@ menu "SignalBench FPGA SPI Live Bring-up"
         default n
         help
             Compatibility option for older line-decoder bring-up builds.
-            The live BLE path now preserves binary FPGA SPI packets and wraps
-            them in SignalBench packets with a five-byte header and captured values for the mobile app. Use raw hex
+            The live BLE path decodes FPGA sniffer records into protocol v3
+            notifications (seven-byte header). Use raw hex
             console output or raw hex mirroring to inspect received SPI bytes.
 
     config SIGNALBENCH_FPGA_SPI_CLOCK_HZ
@@ -69,60 +69,54 @@ menu "SignalBench FPGA SPI Live Bring-up"
     choice SIGNALBENCH_FPGA_PAYLOAD
         prompt "FPGA link payload format"
         depends on SIGNALBENCH_SPI_LIVE_FPGA
-        default SIGNALBENCH_FPGA_PAYLOAD_RAW
+        default SIGNALBENCH_FPGA_PAYLOAD_RECORDS
         help
-            What the u16 samples of the framed FPGA link carry.
-
-        config SIGNALBENCH_FPGA_PAYLOAD_RAW
-            bool "Raw samples, forwarded as SPI captured values (spi_frame_stream test counter)"
+            What the u16 samples of the framed FPGA link carry. Protocol v3
+            supports only sniffer records; the former raw-sample payload
+            (spi_frame_stream test counter forwarded as SPI values) was removed
+            because it cannot be expressed as protocol v3 TLVs.
 
         config SIGNALBENCH_FPGA_PAYLOAD_RECORDS
-            bool "Sniffer records (CAN 20 B + UART 8 B + counter 12 B), decoded into CAN / UART records and DIO values"
+            bool "Sniffer records (protocol v3: CAN, UART, counter, I2C, SPI, DIO-8)"
             help
-                validation/battery_can_chain/CONTRACT.md sections 1, 2, 4, 5, 7.
-                Edge-counter records (0xE7 ... 0x7E, P1.10) become digital
-                level samples in protocol 0x02 (DIO). CAN records (0xAA ...
-                0x55) become ID/DLC/data/status/timestamp groups in protocol
-                0x03; UART records (0xC5 ... 0x5A) become channel/baud/timestamp/
-                data/status runs in protocol 0x04. Per-record TLVs are retained
-                so interleaved sniffers remain decodable. Alignment is by marker/length;
-                misaligned
-                input is resynchronised. Loss/errors use the header error
-                bytes. The test-counter check is forced off.
+                docs/PROTOCOL_V3_CONTRACT.md sections 2 and 4. Records are
+                demultiplexed by start byte (AA CAN, C5 UART, E7 counter, 1C I2C,
+                5B SPI, D1 DIO-8) and encoded as protocol v3 notifications with
+                a seven-byte header (global u16 sequence number). Misaligned
+                input is resynchronised. The test-counter check is forced off.
     endchoice
 
     config SIGNALBENCH_FPGA_UART0_BAUD
         int "UART channel 0 baud (RS-232 RX_IN, P1.7) - must match FPGA UART0_BAUD"
         depends on SIGNALBENCH_FPGA_PAYLOAD_RECORDS
-        range 300 1000000
+        range 184 750000
         default 9600
         help
-            Retained for configuration compatibility. The FPGA decodes at its
-            own build-time baud. The current CAN/UART BLE format retains baud
-            and channel metadata; this value labels record runs and controls
-            their gap grouping.
+            Boot baud of this channel. The firmware sends it to the FPGA in the
+            protocol v3 config block (divisor round(12e6 / baud), 16..65535)
+            after every link sync; SET_BAUD changes it at run time. UART TLV
+            0x50 carries the live (FPGA-confirmed) baud.
 
     config SIGNALBENCH_FPGA_UART1_BAUD
         int "UART channel 1 baud (RS-232 TX_IN, P1.8) - must match FPGA UART1_BAUD"
         depends on SIGNALBENCH_FPGA_PAYLOAD_RECORDS
-        range 300 1000000
+        range 184 750000
         default 9600
 
     config SIGNALBENCH_FPGA_UART2_BAUD
         int "UART channel 2 baud (RS-485, P1.3/P1.4) - must match FPGA UART2_BAUD"
         depends on SIGNALBENCH_FPGA_PAYLOAD_RECORDS
-        range 300 1000000
+        range 184 750000
         default 9600
 
     config SIGNALBENCH_FPGA_UART3_BAUD
         int "UART channel 3 baud (Probe UART, P1.9) - must match FPGA UART3_BAUD"
         depends on SIGNALBENCH_FPGA_PAYLOAD_RECORDS
-        range 300 1000000
+        range 184 750000
         default 115200
         help
-            Probe UART, P1.9 (PROBE1 -> U19 -> FPGA pin 32), CONTRACT.md 7.1.
-            Retained for compatibility. The FPGA sets the capture baud; this
-            field labels the channel-3 record runs in the BLE payload.
+            Probe UART, P1.9 (PROBE1 -> U19 -> FPGA pin 32), probe_mode 0.
+            Boot baud sent in the config block, like channels 0..2.
 
     choice SIGNALBENCH_FPGA_SPI_PIN_PROFILE
         prompt "FPGA SPI pin profile"
@@ -202,10 +196,11 @@ menu "SignalBench FPGA SPI Live Bring-up"
             header and CRC: 2048 gives a 1.98 Mbps ceiling at 2 MHz SCK.
 
     config SIGNALBENCH_FPGA_SPI_CHECK_COUNTER
-        bool "Check the FPGA test counter"
+        bool "Deprecated: check the FPGA test counter (raw payload only, removed)"
         depends on SIGNALBENCH_SPI_LIVE_FPGA
-        default y
+        default n
         help
+            Unused since protocol v3 removed the raw payload. Formerly:
             spi_frame_stream's fake sensor sends an incrementing 16-bit
             counter. With this on, the reader checks every sample and counts
             any gap the FPGA did not report as a buffer-full drop as

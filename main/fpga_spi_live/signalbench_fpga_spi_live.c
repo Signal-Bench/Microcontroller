@@ -22,11 +22,10 @@
 #endif
 
 #include "signalbench_board_pins.h"
-#include "signalbench_stream_frame.h"
-#include "signalbench_fpga_spi_frame.h"
+#include "signalbench_fpga_cfg.h"
 #include "signalbench_fpga_spi_control.h"
 #include "signalbench_fpga_link.h"
-#include "signalbench_link_records.h"
+#include "signalbench_rec_pipeline.h"
 #include "signalbench_wire_format.h"
 
 #ifndef CONFIG_SIGNALBENCH_FPGA_SPI_CLOCK_HZ
@@ -39,10 +38,6 @@
 
 #ifndef CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES
 #define CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES 2048
-#endif
-
-#ifndef CONFIG_SIGNALBENCH_FPGA_SPI_CHECK_COUNTER
-#define CONFIG_SIGNALBENCH_FPGA_SPI_CHECK_COUNTER 0
 #endif
 
 #ifndef CONFIG_SIGNALBENCH_FPGA_SPI_ALLOW_USB_PAD_RECLAIM
@@ -65,8 +60,8 @@
 #define CONFIG_SIGNALBENCH_STREAM_DIAGNOSTICS 0
 #endif
 
-#ifndef CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS
-#define CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS 0
+#if !CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS
+#error "Protocol v3 firmware supports only the sniffer-record payload (CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS)"
 #endif
 
 #ifndef CONFIG_SIGNALBENCH_FPGA_CORE_CLOCK_HZ
@@ -113,17 +108,9 @@ typedef struct {
     uint32_t spi_errors;
     uint32_t tx_failures;
     uint32_t skipped_reads;
+    uint32_t cfg_sent;
+    uint32_t cfg_errors;
 } sb_fpga_spi_stats_t;
-
-// Payload received from the FPGA but not yet handed to the output. It points
-// into s_rx_buf, so no new SPI read may start while it is pending — which is
-// also what keeps the CPU from touching a buffer the DMA is writing.
-typedef struct {
-    const uint8_t *data;
-    size_t len;
-    size_t sent;
-    bool output_was_ready;
-} sb_fpga_spi_pending_t;
 
 static bool s_enable = true;
 static bool s_task_live;
@@ -133,10 +120,9 @@ static SemaphoreHandle_t s_spi_mutex;
 static TaskHandle_t s_task_handle;
 static sb_stream_output_t s_output;
 static sb_fpga_spi_stats_t s_stats;
-static uint16_t s_frame_sequence;
 static bool s_usb_pad_reclaim_warning_logged;
 static sb_fpga_link_t s_link;
-static uint8_t *s_tx_buf;   // DMA-capable, SB_FPGA_SPI_READ_LEN bytes
+static uint8_t *s_tx_buf;   // DMA-capable, SB_FPGA_SPI_READ_LEN bytes (0x5C block, then 0xC3 block)
 static uint8_t *s_rx_buf;
 
 // Error snapshot: the SPI task publishes both bytes under s_pub_lock; senders
@@ -382,9 +368,9 @@ esp_err_t sb_fpga_spi_live_init_bus(void)
 //     through a bounce buffer, so a mistake is loud.
 //   * spi_device_transmit() blocks until the DMA has finished; the CPU only
 //     reads rx_buf after it returns, and the task never starts a read while
-//     received payload is still pending.
-//   * Interrupt-driven, unlike polling_transmit, so a 2 KB read (~8 ms at
-//     2 MHz) sleeps the task instead of spinning the CPU.
+//     received records are still queued.
+//   * Interrupt-driven, unlike polling_transmit, so a 2 KB read (~16 ms at
+//     1 MHz) sleeps the task instead of spinning the CPU.
 static esp_err_t fpga_spi_transmit(const uint8_t *tx_buf, uint8_t *rx_buf, size_t len)
 {
     spi_transaction_t transaction = {
@@ -415,7 +401,6 @@ static esp_err_t fpga_spi_exchange(const uint8_t *tx_buf, uint8_t *rx_buf, size_
     return err;
 }
 
-
 static void dump_rx_raw_console(const uint8_t *rx_buf, size_t len)
 {
 #if CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_BINARY
@@ -434,73 +419,6 @@ static void dump_rx_raw_console(const uint8_t *rx_buf, size_t len)
 #endif
 }
 
-esp_err_t sb_fpga_spi_live_send_mode(sb_bus_type_t type)
-{
-    if (!sb_bus_type_is_valid(type)) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    // Initialization belongs to the capture task. Do not race its bus/DMA
-    // setup or reclaim USB pads from a second task if initialization failed.
-    if (!s_spi_ready || s_spi_mutex == NULL) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    // A separate CS-low, 8-clock transaction carries the same raw enum byte
-    // as data header byte 3. Never splice it into the 0x5C read/ACK block:
-    // that block has its own CRC and is consumed by the framed reader.
-    // No partial MISO frame is parsed or acknowledged.
-    return sb_fpga_spi_send_mode(s_fpga_dev, s_spi_mutex, type);
-}
-
-#if !CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS
-static void log_rx_status_if_due(TickType_t now, TickType_t *last_stats_log)
-{
-    static uint32_t last_samples;
-    const TickType_t elapsed = now - *last_stats_log;
-    const sb_fpga_link_stats_t *ls = &s_link.stats;
-
-    if (elapsed < SB_MS_TO_TICKS_CEIL(SB_FPGA_SPI_STATS_LOG_MS)) {
-        return;
-    }
-
-    // Payload rate over the interval: 16 bits per new sample.
-    const uint32_t ms = (uint32_t)(elapsed * portTICK_PERIOD_MS);
-    const uint32_t kbps = ms ? (uint32_t)(((uint64_t)(ls->samples_new - last_samples) * 16u) / ms) : 0u;
-    last_samples = ls->samples_new;
-
-    ESP_LOGI(TAG,
-             "FPGA link: %u kbps, samples=%u dup=%u | frames ok=%u bad sync/len/crc=%u/%u/%u | "
-             "fpga_dropped=%u missing=%u unexplained=%u | ctrl_bad=%u ack_rej=%u resync=%u | "
-             "reads=%u spi_err=%u | BLE frames=%u ready=%u tx_fail=%u skipped=%u",
-             (unsigned)kbps, (unsigned)ls->samples_new, (unsigned)ls->samples_dup,
-             (unsigned)ls->frames_ok, (unsigned)ls->bad_sync, (unsigned)ls->bad_len, (unsigned)ls->bad_crc,
-             (unsigned)ls->fpga_dropped, (unsigned)ls->counter_missing, (unsigned)ls->unexplained,
-             (unsigned)ls->ctrl_bad, (unsigned)ls->ack_rejected, (unsigned)ls->resyncs,
-             (unsigned)s_stats.transactions, (unsigned)s_stats.spi_errors,
-             (unsigned)s_stats.frames_sent, sb_frame_output_ready(&s_output) ? 1u : 0u,
-             (unsigned)s_stats.tx_failures, (unsigned)s_stats.skipped_reads);
-    *last_stats_log = now;
-}
-
-// Hand pending payload to the output in even-length chunks. Returns false if
-// the output rejected a chunk; the rest stays pending and is retried with the
-// same sequence number, exactly as the raw reader did.
-static bool send_pending(sb_fpga_spi_pending_t *pending)
-{
-    while (pending->sent < pending->len) {
-        const size_t left = pending->len - pending->sent;
-        const size_t chunk = left > SB_FPGA_SPI_CHUNK_LEN ? SB_FPGA_SPI_CHUNK_LEN : left;
-
-        if (!sb_fpga_spi_send_frame(&pending->data[pending->sent], chunk, &s_frame_sequence,
-                                    &s_output, &s_stats.frames_sent)) {
-            return false;
-        }
-        pending->sent += chunk;
-    }
-    return true;
-}
-
-#endif // !CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS
-
 static bool alloc_dma_buffers(void)
 {
     if (s_tx_buf == NULL) {
@@ -512,10 +430,195 @@ static bool alloc_dma_buffers(void)
     return s_tx_buf != NULL && s_rx_buf != NULL;
 }
 
-// ESP-side record losses (records decoded but never offered to BLE); 0 in raw mode.
-static uint32_t esp_side_record_drops(void);
-// Link errors not covered by sb_fpga_link_stats_t (record parser); 0 in raw mode.
-static uint32_t record_layer_errors(void);
+static uint32_t now_ms(void)
+{
+    return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+}
+
+static bool output_ready(void)
+{
+    if (s_output.tx == NULL) {
+        return false;
+    }
+    return (s_output.is_ready == NULL) ? true : s_output.is_ready();
+}
+
+// ---------------------------------------------------------------------------
+// Protocol v3 config block (contract section 3).
+//
+// Shared state: s_cfg is written by the control worker (requests) and the SPI task
+// (send / echo bookkeeping), always under s_cfg_lock, for a few instructions at a
+// time; the SPI transfer itself happens outside the lock on a copied block.
+// ---------------------------------------------------------------------------
+
+#ifndef CONFIG_SIGNALBENCH_FPGA_UART0_BAUD
+#define CONFIG_SIGNALBENCH_FPGA_UART0_BAUD 9600
+#endif
+#ifndef CONFIG_SIGNALBENCH_FPGA_UART1_BAUD
+#define CONFIG_SIGNALBENCH_FPGA_UART1_BAUD 9600
+#endif
+#ifndef CONFIG_SIGNALBENCH_FPGA_UART2_BAUD
+#define CONFIG_SIGNALBENCH_FPGA_UART2_BAUD 9600
+#endif
+#ifndef CONFIG_SIGNALBENCH_FPGA_UART3_BAUD
+#define CONFIG_SIGNALBENCH_FPGA_UART3_BAUD 115200
+#endif
+
+#define SB_CFG_WAIT_POLL_MS 10u
+
+static portMUX_TYPE s_cfg_lock = portMUX_INITIALIZER_UNLOCKED;
+static sb_fpga_cfg_sm_t s_cfg;
+static bool s_cfg_ready;
+
+static void cfg_init_once(void)
+{
+    static const uint32_t boot_baud[SB_CFG_UART_CHANNELS] = {
+        CONFIG_SIGNALBENCH_FPGA_UART0_BAUD, CONFIG_SIGNALBENCH_FPGA_UART1_BAUD,
+        CONFIG_SIGNALBENCH_FPGA_UART2_BAUD, CONFIG_SIGNALBENCH_FPGA_UART3_BAUD,
+    };
+    taskENTER_CRITICAL(&s_cfg_lock);
+    if (!s_cfg_ready) {
+        sb_fpga_cfg_sm_init(&s_cfg, boot_baud);
+        s_cfg_ready = true;
+    }
+    taskEXIT_CRITICAL(&s_cfg_lock);
+}
+
+// SPI task: send the block when due (change, resync, or unconfirmed for 100 ms).
+static void cfg_service(void)
+{
+    uint8_t block[SB_CFG_BLOCK_LEN];
+    bool due;
+
+    taskENTER_CRITICAL(&s_cfg_lock);
+    due = sb_fpga_cfg_sm_due(&s_cfg, now_ms()) && sb_fpga_cfg_sm_block(&s_cfg, block) == SB_CFG_BLOCK_LEN;
+    taskEXIT_CRITICAL(&s_cfg_lock);
+    if (!due) {
+        return;
+    }
+    const esp_err_t err = sb_fpga_spi_send_config(s_fpga_dev, s_spi_mutex, s_tx_buf, block);
+    taskENTER_CRITICAL(&s_cfg_lock);
+    sb_fpga_cfg_sm_sent(&s_cfg, now_ms());
+    taskEXIT_CRITICAL(&s_cfg_lock);
+    if (err == ESP_OK) {
+        s_stats.cfg_sent++;
+    } else {
+        s_stats.cfg_errors++;
+        s_stats.spi_errors++;
+    }
+}
+
+static bool cfg_error(void)
+{
+    taskENTER_CRITICAL(&s_cfg_lock);
+    const bool e = s_cfg_ready && sb_fpga_cfg_sm_error(&s_cfg);
+    taskEXIT_CRITICAL(&s_cfg_lock);
+    return e;
+}
+
+// Control worker: wait until the FPGA echoes request `req` (or a later one).
+static esp_err_t cfg_wait(uint32_t req, uint32_t timeout_ms)
+{
+    if (req == 0u) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    for (uint32_t waited = 0u;; waited += SB_CFG_WAIT_POLL_MS) {
+        taskENTER_CRITICAL(&s_cfg_lock);
+        const bool done = sb_fpga_cfg_sm_done(&s_cfg, req);
+        taskEXIT_CRITICAL(&s_cfg_lock);
+        if (done) {
+            return ESP_OK;
+        }
+        if (waited >= timeout_ms) {
+            return ESP_ERR_TIMEOUT;
+        }
+        vTaskDelay(SB_MS_TO_TICKS_CEIL(SB_CFG_WAIT_POLL_MS));
+    }
+}
+
+esp_err_t sb_fpga_spi_live_request_probe_mode(uint8_t probe_mode)
+{
+    if (probe_mode >= SB_CFG_PROBE_MODES) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    cfg_init_once();
+    taskENTER_CRITICAL(&s_cfg_lock);
+    const uint32_t req = sb_fpga_cfg_sm_set_probe_mode(&s_cfg, probe_mode);
+    taskEXIT_CRITICAL(&s_cfg_lock);
+    return (req != 0u) ? ESP_OK : ESP_ERR_INVALID_ARG;
+}
+
+esp_err_t sb_fpga_spi_live_set_uart_baud(uint8_t channel, uint32_t baud, uint32_t timeout_ms)
+{
+    uint16_t div;
+
+    if (channel >= SB_CFG_UART_CHANNELS || !sb_fpga_cfg_divisor(baud, &div)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (s_task_handle == NULL) {
+        return ESP_ERR_INVALID_STATE;   // nobody would send the block
+    }
+    cfg_init_once();
+    taskENTER_CRITICAL(&s_cfg_lock);
+    const uint32_t req = sb_fpga_cfg_sm_set_baud(&s_cfg, channel, baud);
+    taskEXIT_CRITICAL(&s_cfg_lock);
+    return cfg_wait(req, timeout_ms);
+}
+
+esp_err_t sb_fpga_spi_live_set_spi_cfg(uint8_t spi_cfg, uint32_t timeout_ms)
+{
+    if ((spi_cfg & (uint8_t)~SB_CFG_SPI_MASK) != 0u) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (s_task_handle == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    cfg_init_once();
+    taskENTER_CRITICAL(&s_cfg_lock);
+    const uint32_t req = sb_fpga_cfg_sm_set_spi_cfg(&s_cfg, spi_cfg);
+    taskEXIT_CRITICAL(&s_cfg_lock);
+    return cfg_wait(req, timeout_ms);
+}
+
+uint32_t sb_fpga_spi_live_get_uart_baud(uint8_t channel)
+{
+    if (channel >= SB_CFG_UART_CHANNELS) {
+        return 0u;
+    }
+    cfg_init_once();
+    taskENTER_CRITICAL(&s_cfg_lock);
+    const uint32_t b = s_cfg.applied_baud[channel];
+    taskEXIT_CRITICAL(&s_cfg_lock);
+    return b;
+}
+
+void sb_fpga_spi_live_get_cfg_status(uint8_t *gen, uint8_t *probe_mode_confirmed)
+{
+    cfg_init_once();
+    taskENTER_CRITICAL(&s_cfg_lock);
+    const uint8_t g = sb_fpga_cfg_sm_gen(&s_cfg);
+    const uint8_t m = sb_fpga_cfg_sm_mode_confirmed(&s_cfg);
+    taskEXIT_CRITICAL(&s_cfg_lock);
+    if (gen != NULL) *gen = g;
+    if (probe_mode_confirmed != NULL) *probe_mode_confirmed = m;
+}
+
+// ---------------------------------------------------------------------------
+// Sniffer records (contract section 2) -> notifications (section 4), via the pure
+// record pipeline. Backpressure: the next SPI read - and with it the ack that lets
+// the FPGA free these records - is only issued once BLE has accepted every queued
+// record. A refused notification is retried on the next poll.
+//
+// Shared state: s_rec is owned by fpga_spi_rec_task (one task); live_start()
+// initialises it before the task exists.
+// ---------------------------------------------------------------------------
+
+static sb_rec_pipe_t s_rec;
+static uint32_t s_last_dropped;   // FPGA cumulative dropped records at the last frame
+
+static uint32_t esp_side_record_drops(void) { return s_rec.stats.no_client; }
+static uint32_t record_layer_errors(void) { return s_rec.parser.stats.resyncs + s_rec.stats.overrun; }
+
 static void publish_error_indicators(void)
 {
     const sb_fpga_link_stats_t *ls = &s_link.stats;
@@ -525,7 +628,7 @@ static void publish_error_indicators(void)
     if (ls->bad_sync != 0u) fpga_errors |= SB_FPGA_ERROR_SYNC;
     if (ls->bad_len != 0u) fpga_errors |= SB_FPGA_ERROR_LENGTH;
     if (ls->bad_crc != 0u) fpga_errors |= SB_FPGA_ERROR_CRC;
-    if (ls->ctrl_bad != 0u || ls->ack_rejected != 0u) fpga_errors |= SB_FPGA_ERROR_CONTROL;
+    if (ls->ctrl_bad != 0u || ls->ack_rejected != 0u || cfg_error()) fpga_errors |= SB_FPGA_ERROR_CONTROL;
     if (ls->fpga_dropped != 0u) fpga_errors |= SB_FPGA_ERROR_DROPPED;
     if (ls->resyncs != 0u || ls->unexplained != 0u) fpga_errors |= SB_FPGA_ERROR_LINK_OTHER;
     if (s_stats.spi_errors != 0u) mcu_errors |= SB_MCU_ERROR_SPI;
@@ -533,11 +636,11 @@ static void publish_error_indicators(void)
     // Records are only discarded while the output is not ready, so everything
     // discarded before a subscriber could receive data is excluded here. The
     // cumulative count stays in the console REC line.
-    const bool output_ready = sb_frame_output_ready(&s_output);
-    if (output_ready && !s_output_was_ready) {
+    const bool ready = output_ready();
+    if (ready && !s_output_was_ready) {
         s_drop_base = esp_side_record_drops();
     }
-    s_output_was_ready = output_ready;
+    s_output_was_ready = ready;
     if (esp_side_record_drops() != s_drop_base) mcu_errors |= SB_MCU_ERROR_DROPPED;
 
     taskENTER_CRITICAL(&s_pub_lock);
@@ -560,357 +663,77 @@ bool sb_fpga_spi_live_get_error_indicators(uint8_t *fpga_errors, uint8_t *mcu_er
     return valid;
 }
 
-// One framed read per iteration:
-//   1. Build the control block, acknowledging everything received so far.
-//   2. Clock SB_FPGA_SPI_READ_LEN bytes (DMA).
-//   3. Check the frame; keep only samples not received before.
-//   4. Hand them to the output; while it refuses, retry without reading, so
-//      the FPGA keeps them (nothing is acked until the next read).
-//   5. If the frame filled the read, the FPGA has more: read again at once.
-//      Otherwise wait for the poll period.
-#if !CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS
-static void fpga_spi_live_task(void *arg)
+static bool io_tx(void *ctx, const uint8_t *pkt, size_t len)
 {
-    sb_fpga_spi_pending_t pending = {0};
-    bool read_again = false;
-    TickType_t last_wake = xTaskGetTickCount();
-    TickType_t last_stats_log = last_wake;
-    (void)arg;
-
-    while (1) {
-        // Every iteration, including the error / disabled paths below.
-        publish_error_indicators();
-        if (!s_task_live) {
-            s_task_handle = NULL;
-            vTaskDelete(NULL);
-            return;
-        }
-
-        if (!s_enable) {
-            vTaskDelay(SB_MS_TO_TICKS_CEIL(20));
-            last_wake = xTaskGetTickCount();
-            continue;
-        }
-
-        if (s_rx_buf == NULL && (sb_fpga_spi_live_init_bus() != ESP_OK || !alloc_dma_buffers())) {
-            ESP_LOGW(TAG, "FPGA SPI bus or DMA buffers unavailable, retrying");
-            vTaskDelay(SB_MS_TO_TICKS_CEIL(1000));
-            last_wake = xTaskGetTickCount();
-            continue;
-        }
-
-        read_again = false;
-        if (pending.sent >= pending.len) {
-            sb_fpga_link_frame_t frame;
-
-            sb_fpga_link_build_ctrl(&s_link, s_tx_buf, SB_FPGA_SPI_READ_LEN);
-            const esp_err_t err = fpga_spi_exchange(s_tx_buf, s_rx_buf, SB_FPGA_SPI_READ_LEN);
-            if (err != ESP_OK) {
-                s_stats.spi_errors++;
-                ESP_LOGW(TAG, "SPI read failed: %s", esp_err_to_name(err));
-                vTaskDelay(SB_MS_TO_TICKS_CEIL(100));
-                last_wake = xTaskGetTickCount();
-                continue;
-            }
-            s_stats.transactions++;
-            s_stats.bytes_clocked += SB_FPGA_SPI_READ_LEN;
-
-            if (raw_console_dump_enabled() || raw_console_mirror_enabled()) {
-                dump_rx_raw_console(s_rx_buf, SB_FPGA_SPI_READ_LEN);
-            }
-
-            // Always parse, even in raw-dump mode: the next read's ack is
-            // what lets the FPGA free this data.
-            if (sb_fpga_link_process(&s_link, s_rx_buf, SB_FPGA_SPI_READ_LEN, &frame) == SB_FPGA_LINK_OK) {
-                read_again = frame.full;
-                if (frame.payload_len > 0 && !raw_console_dump_enabled()) {
-                    pending.data = frame.payload;
-                    pending.len = frame.payload_len;
-                    pending.sent = 0;
-                    pending.output_was_ready = sb_frame_output_ready(&s_output);
-                }
-            }
-        }
-
-        if (pending.sent < pending.len) {
-            if (send_pending(&pending)) {
-                if (!pending.output_was_ready) {
-                    s_stats.skipped_reads++;
-                }
-            } else {
-                s_stats.tx_failures++;
-                read_again = false;
-            }
-        }
-
-        log_rx_status_if_due(xTaskGetTickCount(), &last_stats_log);
-
-        if (read_again && pending.sent >= pending.len) {
-            // The FPGA buffer has more than one read's worth; drain it now.
-            taskYIELD();
-            last_wake = xTaskGetTickCount();
-            continue;
-        }
-
-        const TickType_t period = SB_MS_TO_TICKS_CEIL(CONFIG_SIGNALBENCH_FPGA_SPI_POLL_PERIOD_MS);
-        const TickType_t now = xTaskGetTickCount();
-        if ((now - last_wake) >= period) {
-            last_wake = now;
-        }
-        vTaskDelayUntil(&last_wake, period);
-    }
+    (void)ctx;
+    return s_output.tx != NULL && s_output.tx(pkt, len);
 }
 
-static uint32_t esp_side_record_drops(void) { return 0u; }
-static uint32_t record_layer_errors(void) { return 0u; }
-#endif // !CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS
-
-#if CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS
-// ---------------------------------------------------------------------------
-// Sniffer-record payload (CONTRACT.md sections 1, 2, 4, 5, 7): the FPGA link
-// payload is CAN (20 B), UART (8 B) and edge-counter (12 B) records
-// interleaved. Each read's records are demultiplexed into three small queues
-// and packed into CAN, UART and DIO SB frames (separate frames, as many groups
-// per BLE packet as the MTU allows). Backpressure is unchanged from the raw path: the next SPI read -
-// and with it the ack that lets the FPGA free these records - is only issued
-// once BLE has accepted every queued record. A refused send is retried with
-// the same sequence number on the next poll.
-//
-// Shared state: everything below is owned by fpga_spi_live_task (one task);
-// live_start() initialises it before the task exists.
-// ---------------------------------------------------------------------------
-
-#ifndef CONFIG_SIGNALBENCH_FPGA_UART0_BAUD
-#define CONFIG_SIGNALBENCH_FPGA_UART0_BAUD 9600
-#endif
-#ifndef CONFIG_SIGNALBENCH_FPGA_UART1_BAUD
-#define CONFIG_SIGNALBENCH_FPGA_UART1_BAUD 9600
-#endif
-#ifndef CONFIG_SIGNALBENCH_FPGA_UART2_BAUD
-#define CONFIG_SIGNALBENCH_FPGA_UART2_BAUD 9600
-#endif
-#ifndef CONFIG_SIGNALBENCH_FPGA_UART3_BAUD
-#define CONFIG_SIGNALBENCH_FPGA_UART3_BAUD 115200
-#endif
-
-// Worst case per read: fresh payload (READ - 24 bytes) plus up to 19 bytes of
-// a partial record carried over, plus the parser's feed headroom.
-#define SB_CAN_QUEUE_CAP  (((size_t)CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES / SB_CAN_REC_LEN) + 2u)
-#define SB_UART_QUEUE_CAP (((size_t)CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES / SB_UART_REC_LEN) + 6u)
-#define SB_CTR_QUEUE_CAP  (((size_t)CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES / SB_CTR_REC_LEN) + 4u)
-_Static_assert(SB_STREAM_MAX_PAYLOAD >= SB_CAN_FRAME_MIN_LEN, "SB frame too small for one CAN record");
-_Static_assert(SB_STREAM_MAX_PAYLOAD >= SB_UART_FRAME_MIN_LEN, "SB frame too small for one UART run");
-_Static_assert(SB_CAN_FRAME_MIN_LEN >= SB_CTR_FRAME_MIN_LEN, "BLE readiness (MTU >= CAN min) must cover a DIO frame");
-
-typedef struct {
-    sb_link_rec_parser_t parser;
-    sb_can_record_t can_q[SB_CAN_QUEUE_CAP];
-    sb_uart_record_t uart_q[SB_UART_QUEUE_CAP];
-    sb_ctr_record_t ctr_q[SB_CTR_QUEUE_CAP];
-    size_t can_head, can_count;
-    size_t uart_head, uart_count;
-    size_t ctr_head, ctr_count;
-    uint32_t last_dropped;       // FPGA cumulative dropped samples at the last frame
-    uint32_t drop_samples;       // FPGA drops not yet reported by a packet error flag
-    uint32_t fpga_dropped_total; // FPGA record drops in this stream session (console diagnostics)
-    bool link_dropped;           // drops since the previous CAN packet
-    bool dio_link_dropped;       // drops since the previous DIO packet
-    uint16_t uart_seq;           // Transport 0x04 sequence space (CAN uses s_frame_sequence)
-    uint16_t dio_seq;            // Transport 0x02 sequence space
-    uint32_t can_sent;
-    uint32_t uart_sent;
-    uint32_t ctr_sent;
-    uint32_t no_client;          // records decoded while no BLE subscriber: discarded (as raw mode)
-    uint32_t overrun;            // queue too small: must stay 0
-    uint32_t mtu_too_small;      // a frame could not hold one record
-    uint8_t tx[SB_STREAM_MAX_PAYLOAD];
-} sb_rec_state_t;
-
-static sb_rec_state_t s_rec;
-static const uint32_t s_uart_baud[SB_UART_CHANNELS] = {
-    CONFIG_SIGNALBENCH_FPGA_UART0_BAUD, CONFIG_SIGNALBENCH_FPGA_UART1_BAUD, CONFIG_SIGNALBENCH_FPGA_UART2_BAUD,
-    CONFIG_SIGNALBENCH_FPGA_UART3_BAUD,
-};
-
-static uint32_t esp_side_record_drops(void) { return s_rec.no_client; }
-static uint32_t record_layer_errors(void) { return s_rec.parser.stats.resyncs + s_rec.overrun; }
-
-static size_t rec_queued(void)
+static bool io_ready(void *ctx)
 {
-    return s_rec.can_count + s_rec.uart_count + s_rec.ctr_count;
+    (void)ctx;
+    return output_ready();
 }
 
-static void rec_discard_queued(void)
+static size_t io_max_len(void *ctx)
 {
-    s_rec.no_client += (uint32_t)rec_queued();
-    s_rec.can_count = 0;
-    s_rec.uart_count = 0;
-    s_rec.ctr_count = 0;
+    (void)ctx;
+    return (s_output.max_len != NULL) ? s_output.max_len() : SB_WIRE_MAX_FRAME_LEN;
 }
 
-static size_t rec_output_max_len(void)
+static bool io_forwarded(void *ctx, uint8_t protocol)
 {
-    size_t max = SB_STREAM_MAX_PAYLOAD;
-
-    if (s_output.max_len != NULL) {
-        const size_t m = s_output.max_len();
-        if (m < max) {
-            max = m;
-        }
-    }
-    return max;
-}
-
-// Pending loss count (reported as header error flags only). With the can_frame_link_board gateware the frame header's
-// `dropped` counts whole RECORDS of any type (README "What the ESP must handle"),
-// so drop_samples holds a record count despite its name and is kept internally; the wire carries only a loss flag.
-static uint16_t rec_overflow_value(void)
-{
-    const uint32_t r = s_rec.drop_samples;
-    return (r > 0xFFFFu) ? 0xFFFFu : (uint16_t)r;
-}
-
-static void rec_overflow_reported(uint16_t ovf)
-{
-    s_rec.drop_samples = ((uint32_t)ovf >= s_rec.drop_samples) ? 0u : (s_rec.drop_samples - ovf);
+    (void)ctx;
+    return sb_ble_control_transport_forwarded(protocol);
 }
 
 // resynced: the stream position jumped (first sync or FPGA restart / ACK_REJECTED).
-// lost: it jumped while we were already synced, so records the FPGA never got an ack for
-// are gone - flag it as a link drop (review F5).
+// lost: it jumped while we were already synced, so records the FPGA never got an ack
+// for are gone - flag it as a link drop.
 static void rec_ingest(const sb_fpga_link_frame_t *frame, bool resynced, bool lost)
 {
-    sb_link_rec_out_t out = {
-        .can = s_rec.can_q, .can_cap = SB_CAN_QUEUE_CAP,
-        .uart = s_rec.uart_q, .uart_cap = SB_UART_QUEUE_CAP,
-        .ctr = s_rec.ctr_q, .ctr_cap = SB_CTR_QUEUE_CAP,
-    };
+    uint32_t delta = 0u;
 
     if (resynced) {
-        // Stream position jumped (first sync, or the FPGA restarted): a held
-        // partial record no longer continues, and the drop counter restarts.
-        sb_link_rec_parser_reset(&s_rec.parser);
-        s_rec.last_dropped = frame->dropped;
-        if (lost) {
-            s_rec.link_dropped = true;
-            s_rec.dio_link_dropped = true;
-        }
+        sb_rec_pipe_resync(&s_rec, lost);
     } else {
-        const uint32_t delta = frame->dropped - s_rec.last_dropped;   // mod 2^32
-        s_rec.last_dropped = frame->dropped;
-        if (delta != 0u) {
-            s_rec.drop_samples += delta;
-            s_rec.fpga_dropped_total += delta;
-            s_rec.link_dropped = true;
-            s_rec.dio_link_dropped = true;
-        }
+        delta = frame->dropped - s_last_dropped;   // mod 2^32
     }
-    if ((frame->status & SB_FPGA_LINK_ST_DROPPED) != 0u) {
-        s_rec.link_dropped = true;
-        s_rec.dio_link_dropped = true;
-    }
-
-    const size_t used = sb_link_rec_feed(&s_rec.parser, frame->payload, frame->payload_len, &out);
-    s_rec.can_head = 0;
-    s_rec.can_count = out.can_n;
-    s_rec.uart_head = 0;
-    s_rec.uart_count = out.uart_n;
-    s_rec.ctr_head = 0;
-    s_rec.ctr_count = out.ctr_n;
-    if (used < frame->payload_len) {
-        // Cannot happen with the queue capacities above; count it if it does.
-        s_rec.overrun++;
-        sb_link_rec_parser_reset(&s_rec.parser);
-    }
-    if (rec_queued() > 0 && !sb_frame_output_ready(&s_output)) {
-        rec_discard_queued();
+    s_last_dropped = frame->dropped;
+    (void)sb_rec_pipe_ingest(&s_rec, frame->payload, frame->payload_len, delta,
+                             (frame->status & SB_FPGA_LINK_ST_DROPPED) != 0u, now_ms());
+    if (sb_rec_pipe_queued(&s_rec) > 0 && !output_ready()) {
+        sb_rec_pipe_discard(&s_rec);
         s_stats.skipped_reads++;
     }
 }
 
-typedef enum { REC_KIND_CAN, REC_KIND_UART, REC_KIND_CTR } rec_kind_t;
-
-// Returns false if the output refused a frame (records stay queued).
-// Order: CAN, then UART, then counter (DIO); retain CAN/UART record metadata.
-// Each encoder reports packet loss using the error bytes in the header.
-static bool rec_send_queued(void)
+// Returns false if the output refused a notification (records stay queued).
+static bool rec_send(void)
 {
+    uint32_t baud[SB_CFG_UART_CHANNELS];
+    uint8_t spi_mode;
+
     // Refresh the snapshot so the first packet after a new subscription does not
     // carry error bits from before it (publish also runs at the top of each loop).
     publish_error_indicators();
-    while (rec_queued() > 0) {
-        size_t packed = 0;
-        size_t len;
-        const uint16_t ovf = rec_overflow_value();
-        const rec_kind_t kind = (s_rec.can_count > 0) ? REC_KIND_CAN :
-                                ((s_rec.uart_count > 0) ? REC_KIND_UART : REC_KIND_CTR);
+    taskENTER_CRITICAL(&s_cfg_lock);
+    memcpy(baud, s_cfg.applied_baud, sizeof(baud));
+    spi_mode = (uint8_t)(s_cfg.applied.spi_cfg & SB_SPI_ST_MODE_MASK);
+    taskEXIT_CRITICAL(&s_cfg_lock);
 
-        const uint8_t protocol = kind == REC_KIND_CAN ? SB_CAN_TRANSPORT :
-                                 kind == REC_KIND_UART ? SB_UART_TRANSPORT : SB_DIO_TRANSPORT;
-        if (!sb_ble_control_transport_forwarded(protocol)) {
-            // Intentional filtering consumes the queue without marking capture loss.
-            if (kind == REC_KIND_CAN) s_rec.can_count = 0;
-            else if (kind == REC_KIND_UART) s_rec.uart_count = 0;
-            else s_rec.ctr_count = 0;
-            continue;
-        }
-        if (!sb_frame_output_ready(&s_output)) {
-            // Subscriber went away: discard, exactly like the raw path.
-            rec_discard_queued();
-            return true;
-        }
-        switch (kind) {
-        case REC_KIND_CAN:
-            len = sb_can_encode_frame(s_rec.tx, rec_output_max_len(), s_frame_sequence,
-                                      &s_rec.can_q[s_rec.can_head], s_rec.can_count,
-                                      ovf, s_rec.link_dropped, &packed);
-            break;
-        case REC_KIND_UART:
-            len = sb_uart_encode_frame(s_rec.tx, rec_output_max_len(), s_rec.uart_seq, s_uart_baud,
-                                       &s_rec.uart_q[s_rec.uart_head], s_rec.uart_count, ovf, &packed);
-            break;
-        case REC_KIND_CTR:
-        default:
-            len = sb_ctr_encode_frame(s_rec.tx, rec_output_max_len(), s_rec.dio_seq,
-                                      &s_rec.ctr_q[s_rec.ctr_head], s_rec.ctr_count,
-                                      s_rec.dio_link_dropped, &packed);
-            break;
-        }
-        if (len == 0 || packed == 0) {
-            s_rec.mtu_too_small++;
-            return false;
-        }
-        if (!s_output.tx(s_rec.tx, len)) {
-            return false;
-        }
-        s_stats.frames_sent++;
-        switch (kind) {
-        case REC_KIND_CAN:
-            rec_overflow_reported(ovf);
-            s_frame_sequence++;
-            s_rec.can_head += packed;
-            s_rec.can_count -= packed;
-            s_rec.can_sent += (uint32_t)packed;
-            s_rec.link_dropped = false;
-            break;
-        case REC_KIND_UART:
-            rec_overflow_reported(ovf);
-            s_rec.uart_seq++;
-            s_rec.uart_head += packed;
-            s_rec.uart_count -= packed;
-            s_rec.uart_sent += (uint32_t)packed;
-            break;
-        case REC_KIND_CTR:
-        default:
-            s_rec.dio_seq++;
-            s_rec.ctr_head += packed;
-            s_rec.ctr_count -= packed;
-            s_rec.ctr_sent += (uint32_t)packed;
-            s_rec.dio_link_dropped = false;
-            break;
-        }
-    }
-    return true;
+    const sb_rec_pipe_io_t io = {
+        .tx = io_tx,
+        .ready = io_ready,
+        .max_len = io_max_len,
+        .forwarded = io_forwarded,
+        .baud = baud,
+        .spi_mode = spi_mode,
+    };
+    const uint32_t before = s_rec.stats.notifications;
+    const bool ok = sb_rec_pipe_send(&s_rec, now_ms(), &io);
+    s_stats.frames_sent += s_rec.stats.notifications - before;
+    return ok;
 }
 
 static void rec_log_status_if_due(TickType_t now, TickType_t *last_stats_log)
@@ -919,35 +742,50 @@ static void rec_log_status_if_due(TickType_t now, TickType_t *last_stats_log)
     const TickType_t elapsed = now - *last_stats_log;
     const sb_fpga_link_stats_t *ls = &s_link.stats;
     const sb_link_rec_stats_t *ps = &s_rec.parser.stats;
+    const sb_rec_pipe_stats_t *rs = &s_rec.stats;
+    uint8_t gen = 0u, mode = 0u;
 
     if (elapsed < SB_MS_TO_TICKS_CEIL(SB_FPGA_SPI_STATS_LOG_MS)) {
         return;
     }
     const uint32_t ms = (uint32_t)(elapsed * portTICK_PERIOD_MS);
-    const uint32_t can_rps = ms ? (uint32_t)(((uint64_t)(s_rec.can_sent - last_can) * 1000u) / ms) : 0u;
-    const uint32_t uart_rps = ms ? (uint32_t)(((uint64_t)(s_rec.uart_sent - last_uart) * 1000u) / ms) : 0u;
-    last_can = s_rec.can_sent;
-    last_uart = s_rec.uart_sent;
+    const uint32_t can_rps = ms ? (uint32_t)(((uint64_t)(rs->sent[SB_REC_KIND_CAN] - last_can) * 1000u) / ms) : 0u;
+    const uint32_t uart_rps = ms ? (uint32_t)(((uint64_t)(rs->sent[SB_REC_KIND_UART] - last_uart) * 1000u) / ms) : 0u;
+    last_can = rs->sent[SB_REC_KIND_CAN];
+    last_uart = rs->sent[SB_REC_KIND_UART];
+    sb_fpga_spi_live_get_cfg_status(&gen, &mode);
 
     ESP_LOGI(TAG,
-             "REC: CAN %u/s UART %u/s to BLE | can=%u/%u uart=%u/%u ctr=%u/%u (decoded/sent) no_client=%u overrun=%u | "
-             "resync=%u skipped=%u | fpga_dropped=%u records (total %u) | frames ok=%u bad sync/len/crc=%u/%u/%u "
-             "ctrl_bad=%u ack_rej=%u | reads=%u spi_err=%u | BLE frames=%u tx_fail=%u mtu_small=%u",
+             "REC: CAN %u/s UART %u/s | decoded/sent can=%u/%u uart=%u/%u dio=%u/%u ctr=%u/%u i2c=%u/%u spi=%u/%u | "
+             "filtered=%u no_client=%u overrun=%u mtu_small=%u | resync=%u skipped=%u | fpga_dropped=%u (session %u) | "
+             "frames ok=%u bad sync/len/crc=%u/%u/%u ctrl_bad=%u ack_rej=%u | reads=%u spi_err=%u | "
+             "cfg gen=%u mode=%u sent=%u err=%u | BLE frames=%u tx_fail=%u",
              (unsigned)can_rps, (unsigned)uart_rps,
-             (unsigned)ps->can_records, (unsigned)s_rec.can_sent,
-             (unsigned)ps->uart_records, (unsigned)s_rec.uart_sent,
-             (unsigned)ps->ctr_records, (unsigned)s_rec.ctr_sent,
-             (unsigned)s_rec.no_client, (unsigned)s_rec.overrun,
+             (unsigned)ps->can_records, (unsigned)rs->sent[SB_REC_KIND_CAN],
+             (unsigned)ps->uart_records, (unsigned)rs->sent[SB_REC_KIND_UART],
+             (unsigned)ps->dio_records, (unsigned)rs->sent[SB_REC_KIND_DIO],
+             (unsigned)ps->ctr_records, (unsigned)rs->sent[SB_REC_KIND_CTR],
+             (unsigned)ps->i2c_records, (unsigned)rs->sent[SB_REC_KIND_I2C],
+             (unsigned)ps->spi_records, (unsigned)rs->sent[SB_REC_KIND_SPI],
+             (unsigned)rs->filtered, (unsigned)rs->no_client, (unsigned)rs->overrun, (unsigned)rs->mtu_too_small,
              (unsigned)ps->resyncs, (unsigned)ps->skipped_bytes,
-             (unsigned)ls->fpga_dropped, (unsigned)s_rec.fpga_dropped_total, (unsigned)ls->frames_ok, (unsigned)ls->bad_sync,
-             (unsigned)ls->bad_len, (unsigned)ls->bad_crc, (unsigned)ls->ctrl_bad, (unsigned)ls->ack_rejected,
-             (unsigned)s_stats.transactions, (unsigned)s_stats.spi_errors,
-             (unsigned)s_stats.frames_sent, (unsigned)s_stats.tx_failures, (unsigned)s_rec.mtu_too_small);
+             (unsigned)ls->fpga_dropped, (unsigned)rs->fpga_dropped_total, (unsigned)ls->frames_ok,
+             (unsigned)ls->bad_sync, (unsigned)ls->bad_len, (unsigned)ls->bad_crc, (unsigned)ls->ctrl_bad,
+             (unsigned)ls->ack_rejected, (unsigned)s_stats.transactions, (unsigned)s_stats.spi_errors,
+             (unsigned)gen, (unsigned)mode, (unsigned)s_stats.cfg_sent, (unsigned)s_stats.cfg_errors,
+             (unsigned)s_stats.frames_sent, (unsigned)s_stats.tx_failures);
     *last_stats_log = now;
 }
 
-// Same read/ack/poll structure as fpga_spi_live_task, with sniffer records
-// instead of raw SPI chunks.
+// One framed read per iteration:
+//   1. Send the config block if due (its own CS transaction).
+//   2. If nothing is queued: build the control block (acknowledging everything
+//      received so far), clock SB_FPGA_SPI_READ_LEN bytes (DMA), check the frame,
+//      take the config echo, and parse the new records.
+//   3. Hand notifications to BLE; while it refuses, retry without reading, so the
+//      FPGA keeps the records (nothing is acked until the next read).
+//   4. If the frame filled the read, the FPGA has more: read again at once.
+//      Otherwise wait for the poll period.
 static void fpga_spi_rec_task(void *arg)
 {
     bool read_again = false;
@@ -977,8 +815,10 @@ static void fpga_spi_rec_task(void *arg)
             continue;
         }
 
+        cfg_service();
+
         read_again = false;
-        if (rec_queued() == 0) {
+        if (sb_rec_pipe_queued(&s_rec) == 0) {
             sb_fpga_link_frame_t frame;
 
             sb_fpga_link_build_ctrl(&s_link, s_tx_buf, SB_FPGA_SPI_READ_LEN);
@@ -997,25 +837,33 @@ static void fpga_spi_rec_task(void *arg)
                 dump_rx_raw_console(s_rx_buf, SB_FPGA_SPI_READ_LEN);
             }
 
+            // Always parse, even in raw-dump mode: the next read's ack is
+            // what lets the FPGA free this data.
             const bool was_synced = s_link.synced;
             const uint32_t resyncs_before = s_link.stats.resyncs;
             if (sb_fpga_link_process(&s_link, s_rx_buf, SB_FPGA_SPI_READ_LEN, &frame) == SB_FPGA_LINK_OK) {
                 read_again = frame.full;
+                const bool jumped = s_link.stats.resyncs != resyncs_before;
+                taskENTER_CRITICAL(&s_cfg_lock);
+                if (!was_synced || jumped) {
+                    sb_fpga_cfg_sm_resync(&s_cfg);   // send the config after every (re)sync
+                }
+                sb_fpga_cfg_sm_echo(&s_cfg, frame.cfg_gen, frame.cfg_probe_mode);
+                taskEXIT_CRITICAL(&s_cfg_lock);
                 if (!raw_console_dump_enabled()) {
-                    const bool jumped = s_link.stats.resyncs != resyncs_before;
                     rec_ingest(&frame, !was_synced || jumped, was_synced && jumped);
                 }
             }
         }
 
-        if (rec_queued() > 0 && !rec_send_queued()) {
+        if ((sb_rec_pipe_queued(&s_rec) > 0 || sb_rec_pipe_pending(&s_rec) > 0) && !rec_send()) {
             s_stats.tx_failures++;
             read_again = false;
         }
 
         rec_log_status_if_due(xTaskGetTickCount(), &last_stats_log);
 
-        if (read_again && rec_queued() == 0) {
+        if (read_again && sb_rec_pipe_queued(&s_rec) == 0) {
             taskYIELD();
             last_wake = xTaskGetTickCount();
             continue;
@@ -1029,7 +877,6 @@ static void fpga_spi_rec_task(void *arg)
         vTaskDelayUntil(&last_wake, period);
     }
 }
-#endif // CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS
 
 static void live_start(const sb_stream_output_t *output)
 {
@@ -1049,17 +896,14 @@ static void live_start(const sb_stream_output_t *output)
     }
 
     memset(&s_stats, 0, sizeof(s_stats));
-#if CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS
-    // Real sniffer records, not the fake sensor's counter: never counter-check.
+    // Real sniffer records: never counter-check.
     sb_fpga_link_init(&s_link, false);
-    memset(&s_rec, 0, sizeof(s_rec));
-    sb_link_rec_parser_init(&s_rec.parser);
-    TaskFunction_t task_fn = fpga_spi_rec_task;
-#else
-    sb_fpga_link_init(&s_link, CONFIG_SIGNALBENCH_FPGA_SPI_CHECK_COUNTER);
-    TaskFunction_t task_fn = fpga_spi_live_task;
-#endif
-    s_frame_sequence = 0;
+    sb_rec_pipe_init(&s_rec);
+    s_last_dropped = 0u;
+    cfg_init_once();
+    taskENTER_CRITICAL(&s_cfg_lock);
+    sb_fpga_cfg_sm_resync(&s_cfg);
+    taskEXIT_CRITICAL(&s_cfg_lock);
     s_task_live = true;
 
     err = sb_fpga_spi_live_init_bus();
@@ -1072,7 +916,7 @@ static void live_start(const sb_stream_output_t *output)
         ESP_LOGW(TAG, "live SPI bus init will be retried by stream task: %s", esp_err_to_name(err));
     }
 
-    if (xTaskCreate(task_fn, "fpga_spi_live_task", SB_FPGA_SPI_TASK_STACK, NULL,
+    if (xTaskCreate(fpga_spi_rec_task, "fpga_spi_live_task", SB_FPGA_SPI_TASK_STACK, NULL,
                     SB_FPGA_SPI_TASK_PRIO, &s_task_handle) != pdPASS) {
         ESP_LOGE(TAG, "failed to create fpga_spi_live_task");
         s_task_live = false;
@@ -1081,12 +925,11 @@ static void live_start(const sb_stream_output_t *output)
     }
 
     if (!raw_console_dump_enabled()) {
-        ESP_LOGI(TAG, "FPGA framed SPI stream started: %u-byte DMA reads at %u Hz, every %u ms or back to back when full%s",
+        ESP_LOGI(TAG, "FPGA framed SPI stream started: %u-byte DMA reads at %u Hz, every %u ms or back to back "
+                      "when full; protocol v3 records -> notifications, config block 0xC3",
                  (unsigned)CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES,
                  (unsigned)CONFIG_SIGNALBENCH_FPGA_SPI_CLOCK_HZ,
-                 (unsigned)CONFIG_SIGNALBENCH_FPGA_SPI_POLL_PERIOD_MS,
-                 CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS ? ", payload = CAN/UART/counter records -> CAN/UART/DIO values" :
-                 (CONFIG_SIGNALBENCH_FPGA_SPI_CHECK_COUNTER ? ", checking the FPGA test counter" : ""));
+                 (unsigned)CONFIG_SIGNALBENCH_FPGA_SPI_POLL_PERIOD_MS);
     }
 }
 

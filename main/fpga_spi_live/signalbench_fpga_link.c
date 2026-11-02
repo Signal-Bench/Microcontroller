@@ -180,6 +180,8 @@ sb_fpga_link_result_t sb_fpga_link_process(sb_fpga_link_t *link, const uint8_t *
         frame->payload = payload;
         frame->payload_len = 2u * (size_t)fresh;
         frame->full = (count >= (read_len - SB_FPGA_LINK_OVERHEAD) / 2u);
+        frame->cfg_gen = rx[SB_FPGA_LINK_ECHO_GEN_AT];
+        frame->cfg_probe_mode = rx[SB_FPGA_LINK_ECHO_MODE_AT];
     }
     return SB_FPGA_LINK_OK;
 }

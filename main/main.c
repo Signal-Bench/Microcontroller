@@ -17,13 +17,15 @@
 #include "esp_bt_main.h"
 #include "esp_bt_device.h"
 #include "esp_gatt_common_api.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 #include "signalbench_stream_manager.h"
 #include "signalbench_ble_control.h"
 #include "sbb.h"
 #include "sdkconfig.h"
-#include "fpga_spi_live/signalbench_fpga_spi_frame.h"
-#include "fpga_spi_live/signalbench_link_records.h"
+#include "fpga_spi_live/signalbench_fpga_cfg.h"
+#include "fpga_spi_live/signalbench_rec_pipeline.h"
 #include "fpga_spi_live/signalbench_fpga_spi_live.h"
 #include "signalbench_wire_format.h"
 
@@ -39,9 +41,12 @@
 #define CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_MIRROR_RAW_HEX 0
 #endif
 
-#ifndef CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS
-#define CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS 0
+#if !CONFIG_SIGNALBENCH_SPI_LIVE_FPGA || !CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS
+#error "Protocol v3 firmware is the live FPGA sniffer-record build: enable SIGNALBENCH_SPI_LIVE_FPGA and SIGNALBENCH_FPGA_PAYLOAD_RECORDS"
 #endif
+
+// SET_BAUD / SET_SPI_CFG reply once the FPGA echo confirms, else FAILED (contract section 5).
+#define SB_CFG_CONFIRM_TIMEOUT_MS 500u
 
 #define APP_ID_PLACEHOLDER 0
 #define DATA_CHUNK_SIZE 244
@@ -127,6 +132,18 @@ static atomic_uint_fast16_t gatt_mtu = 23;
 //                    frame and retries, and the FPGA keeps the unacked records.
 static atomic_uint_fast32_t ble_notify_err;
 
+// Protocol v3 notification sequence number (contract section 4): one u16 for every
+// notification on the data characteristic, stamped after prepare_notification,
+// advanced only when esp_ble_gatts_send_indicate() returns ESP_OK, reset to 0 on each
+// new connection. Senders are the FPGA task and the control worker (heartbeat), so
+// stamp + send + advance run under s_seq_mutex. The BT task never takes the mutex: a
+// connect bumps s_conn_gen and the next sender resets the counter.
+static SemaphoreHandle_t s_seq_mutex;
+static uint16_t s_seq;
+static uint32_t s_seq_conn_gen;
+static atomic_uint_fast32_t s_conn_gen;
+#define SB_SEQ_LOCK_TIMEOUT_MS 20u
+
 static const uint16_t primary_service_uuid = ESP_GATT_UUID_PRI_SERVICE;
 static const uint16_t character_declaration_uuid = ESP_GATT_UUID_CHAR_DECLARE;
 static const uint16_t character_client_config_uuid = ESP_GATT_UUID_CHAR_CLIENT_CONFIG;
@@ -194,18 +211,11 @@ bool sb_ble_stream_ready(void)
     if (!sb_ble_link_ready()) {
         return false;
     }
-#if CONFIG_SIGNALBENCH_SPI_LIVE_FPGA && CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS
-    // CAN records are packed to whatever the MTU allows; only refuse an MTU
-    // that cannot carry one worst-case record (and so before the exchange).
-    if (gatt_mtu < SB_CAN_FRAME_MIN_LEN + 3u) {
+    // Records are packed to whatever the MTU allows; only refuse an MTU that cannot
+    // carry one worst-case group of any protocol (and so before the exchange).
+    if (gatt_mtu < SB_REC_PIPE_MIN_FRAME_LEN + 3u) {
         return false;
     }
-#elif CONFIG_SIGNALBENCH_SPI_LIVE_FPGA
-    if (sb_stream_manager_get_active() == SB_BUS_SPI &&
-        gatt_mtu < SB_SPI_FRAME_OVERHEAD + SB_FPGA_SPI_CHUNK_LEN + 3u) {
-        return false;
-    }
-#endif
     return true;
 }
 
@@ -244,9 +254,23 @@ static sb_wire_status_t sb_current_wire_status(void)
     return status;
 }
 
+static bool ble_notify_tx(void *ctx, const uint8_t *pkt, size_t len)
+{
+    (void)ctx;
+    // need_confirm = false: a NOTIFICATION (no per-packet ATT confirmation),
+    // matching the characteristic's NOTIFY property and CCCD value 0x0001.
+    const esp_err_t err = esp_ble_gatts_send_indicate(gatt_if_for_notify, conn_id_for_notify,
+                                                      gatt_handle_table[IDX_CHAR_VAL],
+                                                      (uint16_t)len, (uint8_t *)pkt, false);
+    if (err != ESP_OK) {
+        (void)atomic_fetch_add_explicit(&ble_notify_err, 1u, memory_order_relaxed);
+        return false;
+    }
+    return true;
+}
+
 bool sb_ble_send_data_stream(const uint8_t *data, size_t len)
 {
-    esp_err_t err;
     uint16_t max_payload;
     uint8_t packet[DATA_CHUNK_SIZE];
 
@@ -293,40 +317,35 @@ bool sb_ble_send_data_stream(const uint8_t *data, size_t len)
         return false;
     }
 
-    // need_confirm = false: a NOTIFICATION (no per-packet ATT confirmation),
-    // matching the characteristic's NOTIFY property and CCCD value 0x0001.
-    err = esp_ble_gatts_send_indicate(
-        gatt_if_for_notify,
-        conn_id_for_notify,
-        gatt_handle_table[IDX_CHAR_VAL],
-        (uint16_t)len,
-        packet,
-        false
-    );
-    if (err != ESP_OK) {
-        (void)atomic_fetch_add_explicit(&ble_notify_err, 1u, memory_order_relaxed);
+    // The single place seq is applied (sb_wire_send_with_seq).
+    if (s_seq_mutex == NULL ||
+        xSemaphoreTake(s_seq_mutex, pdMS_TO_TICKS(SB_SEQ_LOCK_TIMEOUT_MS)) != pdTRUE) {
         return false;
     }
-    return true;
+    const uint32_t conn_gen = (uint32_t)atomic_load_explicit(&s_conn_gen, memory_order_relaxed);
+    if (conn_gen != s_seq_conn_gen) {
+        s_seq_conn_gen = conn_gen;
+        s_seq = 0u;   // new connection: receivers reset their tracker too
+    }
+    const bool sent = sb_wire_send_with_seq(packet, len, &s_seq, ble_notify_tx, NULL);
+    xSemaphoreGive(s_seq_mutex);
+    return sent;
 }
 
 static void sb_ble_send_no_protocol(void)
 {
     uint8_t packet[SB_WIRE_HEADER_LEN];
-    if (sb_wire_write_header(packet, sizeof(packet), SB_BUS_NONE, 0u, 0u)) {
+    if (sb_wire_write_header(packet, sizeof(packet), SB_BUS_NONE, 0u)) {
         (void)sb_ble_send_data_stream(packet, sizeof(packet));
     }
 }
 
 // PR #3 command dispatcher hooks. All run on the control worker, not the BT task.
+// Raw-build hook only; the records build never switches the stream source.
 static sb_ctl_status_t control_select_source(void *ctx, uint8_t transport)
 {
     (void)ctx;
-#if CONFIG_SIGNALBENCH_SPI_LIVE_FPGA
-    const esp_err_t err = sb_stream_manager_set_fpga_protocol((sb_bus_type_t)transport);
-#else
     const esp_err_t err = sb_stream_manager_select((sb_bus_type_t)transport);
-#endif
     if (err == ESP_OK) return SB_CTL_ST_OK;
     if (err == ESP_ERR_NOT_SUPPORTED) return SB_CTL_ST_NOT_SUPPORTED;
     if (err == ESP_ERR_INVALID_ARG) return SB_CTL_ST_BAD_ARGUMENT;
@@ -345,25 +364,41 @@ static void control_set_enabled(void *ctx, bool enabled)
     sb_stream_manager_set_enable(enabled);
 }
 
+static sb_ctl_status_t cfg_status_of(esp_err_t err)
+{
+    if (err == ESP_OK) return SB_CTL_ST_OK;
+    if (err == ESP_ERR_INVALID_ARG) return SB_CTL_ST_BAD_ARGUMENT;
+    return SB_CTL_ST_FAILED;   // no echo within 500 ms, or the FPGA task is not running
+}
+
+// SET_MODE -> probe_mode (SPI 2, I2C 3, DIO 1, UART 0; CAN / all leave it). The reply
+// does not wait for the echo; GET_STATUS reports the confirmed probe_mode.
+static sb_ctl_status_t control_set_probe_mode(void *ctx, uint8_t transport)
+{
+    (void)ctx;
+    uint8_t probe_mode;
+    if (!sb_fpga_cfg_probe_mode_for_transport(transport, &probe_mode)) {
+        return SB_CTL_ST_OK;
+    }
+    return cfg_status_of(sb_fpga_spi_live_request_probe_mode(probe_mode));
+}
+
 static sb_ctl_status_t control_set_baud(void *ctx, uint8_t channel, uint32_t baud)
 {
-    (void)ctx; (void)channel; (void)baud;
-    return SB_CTL_ST_NOT_SUPPORTED; // FPGA divisors are fixed at build time.
+    (void)ctx;
+    return cfg_status_of(sb_fpga_spi_live_set_uart_baud(channel, baud, SB_CFG_CONFIRM_TIMEOUT_MS));
 }
 
 static uint32_t control_get_baud(void *ctx, uint8_t channel)
 {
     (void)ctx;
-#if CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS
-    static const uint32_t bauds[SB_CTL_UART_CHANNELS] = {
-        CONFIG_SIGNALBENCH_FPGA_UART0_BAUD, CONFIG_SIGNALBENCH_FPGA_UART1_BAUD,
-        CONFIG_SIGNALBENCH_FPGA_UART2_BAUD, CONFIG_SIGNALBENCH_FPGA_UART3_BAUD,
-    };
-    return channel < SB_CTL_UART_CHANNELS ? bauds[channel] : 0u;
-#else
-    (void)channel;
-    return 0u;
-#endif
+    return sb_fpga_spi_live_get_uart_baud(channel);
+}
+
+static sb_ctl_status_t control_set_spi_cfg(void *ctx, uint8_t spi_cfg)
+{
+    (void)ctx;
+    return cfg_status_of(sb_fpga_spi_live_set_spi_cfg(spi_cfg, SB_CFG_CONFIRM_TIMEOUT_MS));
 }
 
 static sb_ctl_status_t control_get_status(void *ctx, sb_ctl_board_status_t *out)
@@ -375,6 +410,7 @@ static sb_ctl_status_t control_get_status(void *ctx, sb_ctl_board_status_t *out)
     out->mcu_errors = sb_ble_control_has_protocol() ? wire.mcu_errors : SB_MCU_ERROR_NO_PROTOCOL;
     out->vbat_mv = SB_CTL_VBAT_UNKNOWN;
     out->current_ma = SB_CTL_CURRENT_UNKNOWN;
+    sb_fpga_spi_live_get_cfg_status(&out->cfg_gen, &out->probe_mode_confirmed);
     sbb_snapshot_t board;
     if (sbb_get_snapshot(&board) == ESP_OK) {
         if (board.gauge_valid) {
@@ -409,12 +445,15 @@ static void control_poweroff(uint8_t predicted)
 }
 
 static const sb_ctl_platform_t control_platform = {
-    .records_build = CONFIG_SIGNALBENCH_FPGA_PAYLOAD_RECORDS,
+    .records_build = true,
+    .baud_runtime_supported = true,
     .select_source = control_select_source,
     .get_stream_enabled = control_get_enabled,
     .set_stream_enabled = control_set_enabled,
+    .set_probe_mode = control_set_probe_mode,
     .set_uart_baud = control_set_baud,
     .get_uart_baud = control_get_baud,
+    .set_spi_cfg = control_set_spi_cfg,
     .get_board_status = control_get_status,
     .power_off_check = control_poweroff_check,
 };
@@ -524,6 +563,11 @@ static void app_main_original_backup(void)
     }
 
     // Finish the capture/control setup before advertising can accept writes.
+    s_seq_mutex = xSemaphoreCreateMutex();
+    if (s_seq_mutex == NULL) {
+        ESP_LOGE(CONN_TAG, "seq mutex allocation failed");
+        return;
+    }
     const sb_stream_output_t output = {
         .tx = sb_ble_send_data_stream,
         .is_ready = sb_ble_stream_ready,
@@ -654,6 +698,7 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
         conn_params.timeout = 400;
         ESP_LOGI(CONN_TAG, "Connected, conn_id %u, remote "ESP_BD_ADDR_STR"",
                 param->connect.conn_id, ESP_BD_ADDR_HEX(param->connect.remote_bda));
+        (void)atomic_fetch_add_explicit(&s_conn_gen, 1u, memory_order_relaxed);   // seq restarts at 0
         is_connected = true;
         notify_enabled = false;
         notify_congested = false;

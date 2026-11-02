@@ -8,24 +8,15 @@
 #define CONFIG_LOG_MAXIMUM_LEVEL ESP_LOG_INFO
 #endif
 
-#ifndef CONFIG_SIGNALBENCH_SPI_LIVE_FPGA
-#define CONFIG_SIGNALBENCH_SPI_LIVE_FPGA 0
-#endif
-
-#include "signalbench_stream_can.h"
-#include "signalbench_stream_dio.h"
-#if CONFIG_SIGNALBENCH_SPI_LIVE_FPGA
-#include "fpga_spi_live/signalbench_fpga_spi_live.h"
-#endif
-#include "signalbench_stream_i2c.h"
+// Only the live FPGA reader (SPI slot) is registered: CAN, UART, DIO, I2C and SPI
+// all arrive from it as sniffer records. The other slots stay NULL, so
+// sb_stream_manager_select() reports NOT_SUPPORTED for them.
 #include "signalbench_stream_spi.h"
-#include "signalbench_stream_uart.h"
 
 static const char *TAG = "SB_STREAM_MGR";
 
 static const sb_stream_driver_t *s_drivers[SB_BUS_COUNT];
 static sb_bus_type_t s_active = SB_BUS_SPI;
-static sb_bus_type_t s_fpga_protocol = SB_BUS_NONE;
 static bool s_initialized;
 static atomic_bool s_enabled = true;
 static sb_stream_output_t s_output;
@@ -54,11 +45,7 @@ void sb_stream_manager_init(const sb_stream_output_t *output)
         return;
     }
 
-    s_drivers[SB_BUS_I2C] = sb_i2c_stream_driver();
     s_drivers[SB_BUS_SPI] = sb_spi_stream_driver();
-    s_drivers[SB_BUS_DIO] = sb_dio_stream_driver();
-    s_drivers[SB_BUS_CAN] = sb_can_stream_driver();
-    s_drivers[SB_BUS_UART] = sb_uart_stream_driver();
 
     if (output != NULL) {
         s_output = *output;
@@ -118,11 +105,6 @@ const char *sb_stream_manager_get_active_name(void)
     return sb_bus_type_to_str(s_active);
 }
 
-sb_bus_type_t sb_stream_manager_get_fpga_protocol(void)
-{
-    return s_fpga_protocol;
-}
-
 void sb_stream_manager_set_enable(bool enable)
 {
     s_enabled = enable;
@@ -132,30 +114,6 @@ void sb_stream_manager_set_enable(bool enable)
     if (s_drivers[s_active] != NULL && s_drivers[s_active]->set_enable != NULL) {
         s_drivers[s_active]->set_enable(enable);
     }
-}
-
-esp_err_t sb_stream_manager_set_fpga_protocol(sb_bus_type_t type)
-{
-    esp_err_t err;
-
-    if (!sb_bus_type_is_valid(type)) {
-        return ESP_ERR_INVALID_ARG;
-    }
-
-#if CONFIG_SIGNALBENCH_SPI_LIVE_FPGA
-    err = sb_fpga_spi_live_send_mode(type);
-#else
-    err = ESP_ERR_NOT_SUPPORTED;
-#endif
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "FPGA mode request failed (mode=%s): %s",
-                 sb_bus_type_to_str(type), esp_err_to_name(err));
-        return err;
-    }
-
-    s_fpga_protocol = type;
-    ESP_LOGI(TAG, "FPGA protocol request transmitted: %s (no FPGA confirmation)", sb_bus_type_to_str(type));
-    return err;
 }
 
 bool sb_stream_manager_get_enable(void)

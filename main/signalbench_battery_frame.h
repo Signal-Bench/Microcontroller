@@ -16,7 +16,7 @@
 #define SB_TRANSPORT_SYSTEM          0x10u
 #define SB_TLV_BATTERY_STATUS        0xB0u
 #define SB_BATTERY_STATUS_LEN        16u
-// Five-byte header + 16 measurement bytes.
+// Seven-byte header + 16 measurement bytes.
 #define SB_BATTERY_FRAME_LEN         (SB_WIRE_HEADER_LEN + SB_BATTERY_STATUS_LEN)
 
 #define SB_TLV_LINK_STATS            0xB2u
@@ -40,13 +40,12 @@ typedef struct {
 // Value (16 bytes, all little-endian):
 //   u32 uptime_ms, u16 vbat_mV, i16 current_mA (+ = charging), u8 soc_pct,
 //   u16 rm_mAh, u16 fcc_mAh, u16 gauge_flags, u8 state
-// seq is internal only; it is not transmitted. Returns SB_BATTERY_FRAME_LEN,
+// seq bytes are left 0 (the BLE send path stamps seq). Returns SB_BATTERY_FRAME_LEN,
 // or 0 if out_max is too small.
-size_t sb_battery_encode_frame(uint8_t *out, size_t out_max, uint16_t seq,
-                               const sbb_battery_report_t *r);
+size_t sb_battery_encode_frame(uint8_t *out, size_t out_max, const sbb_battery_report_t *r);
 
 // Same test-only frame with six u32 statistics appended when link != NULL.
 // Returns SB_BATTERY_LINK_FRAME_LEN (or SB_BATTERY_FRAME_LEN when link == NULL),
 // or 0 if out_max is too small.
-size_t sb_battery_encode_frame_ex(uint8_t *out, size_t out_max, uint16_t seq,
+size_t sb_battery_encode_frame_ex(uint8_t *out, size_t out_max,
                                   const sbb_battery_report_t *r, const sb_link_stats_t *link);

@@ -6,6 +6,10 @@
 // constants and rules here in step with it; the host test replays frames the
 // FPGA testbench actually produced (tests/vectors/fpga_frames.txt).
 //
+// MISO frame header: A5 5A 01 | gen | probe_mode | 6 x 00 | start u32 LE | count u16 LE |
+// dropped u32 LE | status | samples... | crc16 BE. Bytes 3-10 are not checked (bytes 3-4
+// carry the protocol v3 config echo; 5-10 stay 00) and are covered by the CRC.
+//
 // Every SPI read is one frame. The MCU opens each read with a control block
 // on MOSI that acknowledges everything it has received so far; the FPGA only
 // frees acknowledged samples, so a corrupted, short or missed read is resent
@@ -20,6 +24,8 @@
 #define SB_FPGA_LINK_CTRL_LEN       10u
 #define SB_FPGA_LINK_HDR_LEN        22u     // bytes before the first sample
 #define SB_FPGA_LINK_OVERHEAD       24u     // header + CRC
+#define SB_FPGA_LINK_ECHO_GEN_AT    3u
+#define SB_FPGA_LINK_ECHO_MODE_AT   4u
 #define SB_FPGA_LINK_MAX_READ       4096u   // FPGA MAX_FRAME_SAMPLES = (4096 - 24) / 2
 
 #define SB_FPGA_LINK_FLAG_ACK_VALID 0x01u
@@ -44,6 +50,10 @@ typedef struct {
     const uint8_t *payload;  // first sample not received before, inside the rx buffer
     size_t payload_len;      // bytes of new samples (2 per sample, little-endian)
     bool full;               // frame filled the read: more data is probably waiting
+    // Protocol v3 config echo, MISO header bytes 3-4 (0x00 0x00 on pre-v3 gateware and
+    // after an FPGA reset). Covered by the frame CRC; the parser never checks their value.
+    uint8_t cfg_gen;         // byte 3: gen of the last config block the FPGA applied
+    uint8_t cfg_probe_mode;  // byte 4: probe_mode it applied
 } sb_fpga_link_frame_t;
 
 typedef struct {
