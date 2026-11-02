@@ -21,6 +21,16 @@
 // idle flush while the transaction / CS assertion is still open carries cont_next and
 // the segment that continues it carries cont_prev (and no address TLV).
 //
+// Pairing invariant: every cont_next is followed by exactly one cont_prev group of the
+// same protocol. The continuation keeps cont_prev even when its first record carries the
+// dropped bit (cont_prev | dropped). If the next record instead (re)starts a transaction
+// (START, rSTART, CS fall) after an idle flush / partial byte already claimed cont_next,
+// an empty closing group with only cont_prev is written first (I2C 14 04 ts 12 00 13 01
+// 80; SPI 23 04 ts 20 00 21 00 22 01 80|mode) and the new segment starts clean.
+// "Open" means: a record was taken since the last STOP / timeout / CS rise, so bytes
+// captured without their START / CS fall (capture started mid-transaction) also flush
+// with cont_next.
+//
 // The open segment lives in sb_seg_asm_t between calls (its records are consumed, so the
 // FPGA may free them). Callers that may have to retry a refused notification encode
 // into a copy of the assembler and keep the copy only when the send succeeded.
@@ -101,7 +111,7 @@ typedef struct {
 
 typedef struct {
     sb_seg_proto_t proto;
-    bool active;        // I2C transaction (START..STOP/timeout) / CS assertion is open
+    bool active;        // a record was taken since the last STOP / timeout / CS rise
     bool cont_prev;     // the open (or next) segment continues an earlier one
     uint16_t npend;
     sb_seg_entry_t pend[SB_SEG_MAX_ENTRIES];

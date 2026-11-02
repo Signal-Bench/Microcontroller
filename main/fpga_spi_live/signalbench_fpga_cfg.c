@@ -177,15 +177,21 @@ bool sb_fpga_cfg_sm_due(const sb_fpga_cfg_sm_t *sm, uint32_t now_ms)
     return sm->send_now || (!sm->confirmed && (uint32_t)(now_ms - sm->last_send_ms) >= SB_CFG_RESEND_MS);
 }
 
-size_t sb_fpga_cfg_sm_block(const sb_fpga_cfg_sm_t *sm, uint8_t out[SB_CFG_BLOCK_LEN])
-{
-    return (sm != NULL) ? sb_fpga_cfg_encode(out, &sm->want) : 0u;
-}
-
-void sb_fpga_cfg_sm_sent(sb_fpga_cfg_sm_t *sm, uint32_t now_ms)
+size_t sb_fpga_cfg_sm_block(const sb_fpga_cfg_sm_t *sm, uint8_t out[SB_CFG_BLOCK_LEN], uint32_t *req)
 {
     if (sm == NULL) {
-        return;
+        return 0u;
+    }
+    if (req != NULL) {
+        *req = sm->want_req;
+    }
+    return sb_fpga_cfg_encode(out, &sm->want);
+}
+
+void sb_fpga_cfg_sm_sent(sb_fpga_cfg_sm_t *sm, uint32_t now_ms, uint32_t req)
+{
+    if (sm == NULL || req != sm->want_req) {
+        return;   // a newer request arrived during the transfer: it is still due
     }
     sm->send_now = false;
     sm->last_send_ms = now_ms;
@@ -198,6 +204,16 @@ void sb_fpga_cfg_sm_echo(sb_fpga_cfg_sm_t *sm, uint8_t gen, uint8_t probe_mode)
 {
     if (sm == NULL) {
         return;
+    }
+    if (gen == 0u) {
+        // FPGA reset config: whatever it confirmed before is gone.
+        sm->applied.gen = 0u;
+        sm->applied.probe_mode = SB_CFG_PROBE_UART;
+        sm->applied.spi_cfg = 0u;
+        for (size_t i = 0u; i < SB_CFG_UART_CHANNELS; i++) {
+            sm->applied.div[i] = k_reset_div[i];
+            sm->applied_baud[i] = k_reset_baud[i];
+        }
     }
     if (gen == sm->want.gen && probe_mode == sm->want.probe_mode) {
         if (!sm->confirmed) {
@@ -214,6 +230,35 @@ void sb_fpga_cfg_sm_echo(sb_fpga_cfg_sm_t *sm, uint8_t gen, uint8_t probe_mode)
         sm->send_now = true;
         sm->tries = 0u;
     }
+}
+
+bool sb_fpga_cfg_sm_revert_baud(sb_fpga_cfg_sm_t *sm, uint32_t req, uint8_t channel,
+                                uint32_t req_baud, uint32_t prev_baud)
+{
+    if (sm == NULL || channel >= SB_CFG_UART_CHANNELS) {
+        return false;
+    }
+    if (sb_fpga_cfg_sm_done(sm, req)) {
+        return true;
+    }
+    if (sm->want_baud[channel] == req_baud) {
+        (void)sb_fpga_cfg_sm_set_baud(sm, channel, prev_baud);   // prev came from want: always valid
+    }
+    return false;
+}
+
+bool sb_fpga_cfg_sm_revert_spi_cfg(sb_fpga_cfg_sm_t *sm, uint32_t req, uint8_t req_cfg, uint8_t prev_cfg)
+{
+    if (sm == NULL) {
+        return false;
+    }
+    if (sb_fpga_cfg_sm_done(sm, req)) {
+        return true;
+    }
+    if (sm->want.spi_cfg == req_cfg) {
+        (void)sb_fpga_cfg_sm_set_spi_cfg(sm, prev_cfg);
+    }
+    return false;
 }
 
 bool sb_fpga_cfg_sm_error(const sb_fpga_cfg_sm_t *sm)

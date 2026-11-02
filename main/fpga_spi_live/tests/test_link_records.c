@@ -655,13 +655,14 @@ static bool f_tx(void *ctx, const uint8_t *pkt, size_t len)
 static bool f_ready(void *ctx) { return ((fake_io_t *)ctx)->ready; }
 static size_t f_max(void *ctx) { (void)ctx; return 244u; }
 static bool f_fwd(void *ctx, uint8_t p) { const fake_io_t *f = ctx; return f->only == 0xFF || f->only == p; }
+static uint8_t f_sel(void *ctx) { return ((const fake_io_t *)ctx)->only; }
 
 static const uint32_t k_baud[4] = {9600, 9600, 9600, 115200};
 
 static sb_rec_pipe_io_t make_io(fake_io_t *f)
 {
     return (sb_rec_pipe_io_t){.ctx = f, .tx = f_tx, .ready = f_ready, .max_len = f_max, .forwarded = f_fwd,
-                              .baud = k_baud, .spi_mode = 0};
+                              .selected = f_sel, .baud = k_baud, .spi_mode = 0};
 }
 
 static void test_pipeline(void)
@@ -753,18 +754,350 @@ static void test_pipeline(void)
     CHECK(sb_rec_pipe_ingest(&p, s, n, 0, false, 4000));
     CHECK(sb_rec_pipe_send(&p, 4000, &io) && f.n == 0 && p.stats.no_client == 9);
 
-    // Overflow waits for a notification that is actually sent (filtered ones do not count).
+    // Overflow rides on a notification that is actually sent; filtered ones do not count.
+    // Here the only records are filtered, so it goes out alone, as the selected protocol.
     f.ready = true; f.only = 0x03;
+    sb_rec_pipe_set_ready(&p, true);
     CHECK(sb_rec_pipe_ingest(&p, REC_UART_1K, 8, 5, false, 5000));
-    CHECK(sb_rec_pipe_send(&p, 5000, &io) && f.n == 0 && p.drop_records == 5);
-    CHECK(sb_rec_pipe_ingest(&p, REC_CAN_STD, 20, 0, false, 5010));
-    CHECK(sb_rec_pipe_send(&p, 5010, &io) && f.n == 1 && f.pkt[0][7] == 0x03 && f.pkt[0][9] == 5 && p.drop_records == 0);
+    CHECK(sb_rec_pipe_send(&p, 5000, &io) && f.n == 1 && p.drop_records == 0 && p.stats.overflow_only == 1);
+    CHECK(f.len[0] == 11 && f.pkt[0][5] == 0x03 && f.pkt[0][7] == 0x03 && f.pkt[0][9] == 5);
+    f.n = 0;
+    CHECK(sb_rec_pipe_ingest(&p, REC_CAN_STD, 20, 3, false, 5010));
+    CHECK(sb_rec_pipe_send(&p, 5010, &io) && f.n == 1 && f.pkt[0][7] == 0x03 && f.pkt[0][9] == 3 && p.drop_records == 0);
 
     // Link loss at resync marks every protocol's next notification lossy.
     f.n = 0; f.only = 0xFF;
     sb_rec_pipe_resync(&p, true);
     CHECK(sb_rec_pipe_ingest(&p, REC_DIO_HB, 10, 0, false, 6000));
     CHECK(sb_rec_pipe_send(&p, 6000, &io) && f.n == 1 && f.pkt[0][3] == 0x10 && f.pkt[0][4] == 0x40);
+}
+
+// ---------------------------------------------------------------------------
+// Review fixes: loss flags, overflow-only, SPI mode change, cont pairing, header rules
+// ---------------------------------------------------------------------------
+
+// Walk the groups of one I2C / SPI notification; returns the number of groups and writes
+// each group's status byte (in order) to st[].
+static size_t seg_statuses(const uint8_t *pkt, size_t len, uint8_t status_type, uint8_t *st, size_t cap)
+{
+    size_t n = 0;
+    for (size_t i = SB_WIRE_HEADER_LEN; i + 2u <= len; i += 2u + pkt[i + 1u]) {
+        if (pkt[i] == status_type && n < cap) st[n++] = pkt[i + 2u];
+    }
+    return n;
+}
+
+// Fix 1: stale or false loss marks.
+static void test_loss_flags_not_stale(void)
+{
+    static sb_rec_pipe_t p;
+    static fake_io_t f;
+    sb_rec_pipe_io_t io;
+
+    // (a) Loss while nobody was subscribed is not reported to the next subscriber.
+    sb_rec_pipe_init(&p);
+    memset(&f, 0, sizeof(f));
+    f.refuse_at = -1; f.ready = false; f.only = 0xFF;
+    io = make_io(&f);
+    sb_rec_pipe_set_ready(&p, false);
+    sb_rec_pipe_resync(&p, true);                                   // link jump: all protocols lossy
+    CHECK(sb_rec_pipe_ingest(&p, REC_CAN_STD, 20, 7, false, 100));  // + 7 FPGA drops
+    CHECK(sb_rec_pipe_send(&p, 100, &io) && f.n == 0 && p.stats.no_client == 1);
+    f.ready = true;
+    sb_rec_pipe_set_ready(&p, true);                                // new subscriber
+    CHECK(p.drop_records == 0 && p.link_dropped == 0 && p.stats.loss_unreported == 8);
+    CHECK(sb_rec_pipe_ingest(&p, REC_UART_1K, 8, 0, false, 200));
+    CHECK(sb_rec_pipe_send(&p, 200, &io) && f.n == 1);
+    CHECK(f.pkt[0][3] == 0x00 && f.pkt[0][4] == 0x00 && f.pkt[0][7] == 0x52);   // no loss bits, no TLV 03
+    // Drops ingested after the subscriber became ready are its own: reported.
+    f.n = 0;
+    CHECK(sb_rec_pipe_ingest(&p, REC_UART_1K, 8, 2, false, 300));
+    CHECK(sb_rec_pipe_send(&p, 300, &io) && f.n == 1 && f.pkt[0][7] == 0x03 && f.pkt[0][9] == 2);
+
+    // (b) A filtered protocol's loss mark is cleared with its records.
+    sb_rec_pipe_init(&p);
+    f.n = 0; f.only = 0x04;
+    sb_rec_pipe_resync(&p, true);
+    static const uint8_t i2c_closed[16] = { 0x1C, 0x94, 0xA0, 0x00, 0x1E, 0x84, 0x80, 0xC1,
+                                            0x1C, 0x30, 0x30, 0x00, 0x1E, 0x85, 0x8E, 0xC1 };
+    CHECK(sb_rec_pipe_ingest(&p, i2c_closed, 16, 0, false, 400));
+    CHECK(sb_rec_pipe_send(&p, 400, &io) && f.n == 0 && p.stats.filtered == 2);
+    CHECK((p.link_dropped & 0x01u) == 0u && (p.link_dropped & 0x08u) != 0u);   // I2C cleared, CAN kept
+    f.only = 0xFF;
+    CHECK(sb_rec_pipe_ingest(&p, i2c_closed, 16, 0, false, 500));
+    CHECK(sb_rec_pipe_send(&p, 500, &io) && f.n == 1 && f.pkt[0][5] == 0x00 && f.pkt[0][3] == 0x00 && f.pkt[0][4] == 0x00);
+
+    // (c) A confirmed probe_mode change clears every protocol's mark (Overflow counts stay).
+    sb_rec_pipe_init(&p);
+    f.n = 0;
+    sb_rec_pipe_resync(&p, true);
+    p.drop_records = 4;
+    sb_rec_pipe_mode_changed(&p);
+    CHECK(p.link_dropped == 0 && p.drop_records == 4);
+    CHECK(sb_rec_pipe_ingest(&p, REC_DIO_HB, 10, 0, false, 600));
+    CHECK(sb_rec_pipe_send(&p, 600, &io) && f.n == 1 && f.pkt[0][7] == 0x03 && f.pkt[0][9] == 4);
+    sb_rec_pipe_set_ready(NULL, true);
+    sb_rec_pipe_mode_changed(NULL);
+    CHECK(!sb_rec_pipe_has_work(NULL));
+}
+
+// Fix 2: drops with no record to carry them still reach the subscriber (reviewer T3).
+static void test_overflow_only(void)
+{
+    static sb_rec_pipe_t p;
+    static fake_io_t f;
+    sb_rec_pipe_io_t io;
+    const sb_wire_status_t status = {.battery_pct = 50, .fpga_errors = 0, .mcu_errors = 0x01};
+    uint8_t pkt[SB_WIRE_MAX_FRAME_LEN];
+
+    // Nothing selected: protocol FF, TLV 03 only.
+    sb_rec_pipe_init(&p);
+    memset(&f, 0, sizeof(f));
+    f.refuse_at = -1; f.ready = true; f.only = 0xFF;
+    io = make_io(&f);
+    CHECK(sb_rec_pipe_ingest(&p, NULL, 0, 5, false, 0));
+    CHECK(sb_rec_pipe_has_work(&p));
+    CHECK(sb_rec_pipe_send(&p, 100, &io) && f.n == 1 && p.drop_records == 0 && !sb_rec_pipe_has_work(&p));
+    const uint8_t ff_exp[] = {0x00,0x00,0xFF,0x10,0xFF,0xFF,0x04, 0x03,0x02,0x05,0x00};
+    check_bytes("overflow-only, nothing selected", f.pkt[0], f.len[0], ff_exp, sizeof(ff_exp));
+    check_decodes(f.pkt[0], f.len[0]);
+    // Send path: MCU FF while nothing is selected; with "all" selected the real bits + FRAME_LOSS.
+    memcpy(pkt, f.pkt[0], f.len[0]);
+    CHECK(sb_wire_prepare_notification(pkt, f.len[0], false, &status) && pkt[4] == 0xFF && pkt[5] == 0xFF);
+    memcpy(pkt, f.pkt[0], f.len[0]);
+    CHECK(sb_wire_prepare_notification(pkt, f.len[0], true, &status) && pkt[4] == 0x41 && pkt[5] == 0xFF);
+
+    // One protocol selected: that protocol.
+    f.n = 0; f.only = 0x00;
+    CHECK(sb_rec_pipe_ingest(&p, NULL, 0, 0x12345, false, 200));
+    CHECK(sb_rec_pipe_send(&p, 200, &io) && f.n == 1 && f.pkt[0][5] == 0x00 && f.pkt[0][4] == 0x40);
+    CHECK(f.pkt[0][9] == 0xFF && f.pkt[0][10] == 0xFF && p.drop_records == 0x12345u - 0xFFFFu);
+    CHECK(sb_rec_pipe_send(&p, 201, &io) && f.n == 2 && f.pkt[1][9] == 0x46 && f.pkt[1][10] == 0x23 && p.drop_records == 0);
+    check_decodes(f.pkt[0], f.len[0]);
+    p.drop_records = 0;
+
+    // Refused: kept and retried.
+    f.n = 0; f.calls = 0; f.refuse_at = 0;
+    CHECK(sb_rec_pipe_ingest(&p, NULL, 0, 3, false, 300));
+    CHECK(!sb_rec_pipe_send(&p, 300, &io) && f.n == 0 && p.drop_records == 3);
+    f.refuse_at = -1;
+    CHECK(sb_rec_pipe_send(&p, 301, &io) && f.n == 1 && f.pkt[0][9] == 3 && p.drop_records == 0);
+
+    // Records absorbed into an open I2C segment: the I2C encoder itself reports the drops
+    // at once (I2C notification with TLV 03 only); no second overflow-only notification.
+    f.n = 0; f.only = 0xFF;
+    const uint32_t ovf_only_before = p.stats.overflow_only;
+    CHECK(sb_rec_pipe_ingest(&p, REC_I2C_ADDR, 8, 6, false, 400));
+    CHECK(sb_rec_pipe_send(&p, 400, &io) && f.n == 1 && f.len[0] == 11 && f.pkt[0][5] == 0x00 &&
+          f.pkt[0][9] == 6 && p.drop_records == 0 && sb_rec_pipe_pending(&p) == 1 &&
+          p.stats.overflow_only == ovf_only_before);
+    CHECK(sb_rec_pipe_send(&p, 410, &io) && f.n == 2 && f.pkt[1][7] == 0x14 && sb_rec_pipe_pending(&p) == 0);
+}
+
+// Fix 8: a confirmed CPOL/CPHA change writes the open SPI segment with the mode it was
+// captured under before anything newer.
+static void test_spi_mode_change_flushes(void)
+{
+    static sb_rec_pipe_t p;
+    static fake_io_t f;
+    sb_rec_pipe_io_t io;
+    uint8_t st[8];
+    // CS fall + 1 byte (CS still low), then CS rise byte after the mode change.
+    static const uint8_t spi_open[10] = { 0x5B, 0x90, 0x11, 0x22, 0x00, 0x00, 0x00, 0x64, 0x08, 0xB5 };
+    static const uint8_t spi_end[10]  = { 0x5B, 0x50, 0x33, 0x44, 0x00, 0x00, 0x00, 0x6E, 0x08, 0xB5 };
+
+    sb_rec_pipe_init(&p);
+    memset(&f, 0, sizeof(f));
+    f.refuse_at = -1; f.ready = true; f.only = 0xFF;
+    io = make_io(&f);
+    CHECK(sb_rec_pipe_ingest(&p, spi_open, 10, 0, false, 1000));
+    CHECK(sb_rec_pipe_send(&p, 1000, &io) && f.n == 0 && sb_rec_pipe_pending(&p) == 1);
+    io.spi_mode = 0x03;                                  // SET_SPI_CFG confirmed: mode 3
+    CHECK(sb_rec_pipe_ingest(&p, spi_end, 10, 0, false, 1001));
+    CHECK(sb_rec_pipe_send(&p, 1001, &io) && f.n == 2 && sb_rec_pipe_pending(&p) == 0);
+    CHECK(seg_statuses(f.pkt[0], f.len[0], 0x22, st, 8) == 1 && st[0] == (0x04 | 0x10 | 0x00));   // cs_start|cont_next, mode 0
+    CHECK(seg_statuses(f.pkt[1], f.len[1], 0x22, st, 8) == 1 && st[0] == (0x08 | 0x80 | 0x03));   // cs_end|cont_prev, mode 3
+    check_decodes(f.pkt[0], f.len[0]);
+    check_decodes(f.pkt[1], f.len[1]);
+    // Refused old-mode flush: retried, still under the old mode.
+    sb_rec_pipe_init(&p);
+    f.n = 0; f.calls = 0; f.refuse_at = 0;
+    io.spi_mode = 0;
+    CHECK(sb_rec_pipe_ingest(&p, spi_open, 10, 0, false, 2000));
+    CHECK(sb_rec_pipe_send(&p, 2000, &io) && f.n == 0);
+    io.spi_mode = 0x01;
+    CHECK(!sb_rec_pipe_send(&p, 2001, &io) && p.spi_mode == 0 && sb_rec_pipe_pending(&p) == 1);
+    f.refuse_at = -1;
+    CHECK(sb_rec_pipe_send(&p, 2002, &io) && f.n == 1 && p.spi_mode == 1);
+    CHECK(seg_statuses(f.pkt[0], f.len[0], 0x22, st, 8) == 1 && (st[0] & 0x03) == 0x00);
+}
+
+// Fix 6: every cont_next has exactly one matching cont_prev (reviewer T1, T2, T4).
+static void test_cont_pairing(void)
+{
+    uint8_t out[SB_WIRE_MAX_FRAME_LEN];
+    uint8_t st[64];
+    size_t packed = 0, len, used;
+    static sb_seg_asm_t a;
+    static sb_i2c_record_t r[260];
+
+    // T1: a long write cut by a full notification; the next record carries the dropped bit.
+    // The continuation still says cont_prev (and dropped).
+    sb_seg_init(&a, SB_SEG_I2C);
+    size_t n = 0;
+    r[n++] = i2c(0x80 | 0x10 | 0x04, 0xA0, 1000);
+    for (unsigned i = 0; i < 230u; i++) r[n++] = i2c(0x10 | 0x04, (uint8_t)i, 1001u + i);
+    len = sb_i2c_encode_frame(out, 244, &a, r, n, 0, false, false, &packed);
+    CHECK(len == 244 && seg_statuses(out, len, 0x13, st, 64) == 1 && st[0] == 0x11);   // start|cont_next
+    used = packed;
+    r[used].flags |= SB_REC_DROPPED;
+    len = sb_i2c_encode_frame(out, 244, &a, &r[used], n - used, 0, false, true, &packed);
+    CHECK(seg_statuses(out, len, 0x13, st, 64) == 1 && st[0] == (0x80 | 0x20 | 0x10));   // cont_prev|dropped|cont_next(flush)
+    CHECK((out[3] & 0x10) != 0);
+    check_decodes(out, len);
+
+    // T2: SPI capture starts mid-CS (no cs_start): the idle flush says cont_next and the
+    // CS-rise continuation says cont_prev.
+    sb_seg_asm_t *sa = &a;
+    sb_seg_init(sa, SB_SEG_SPI);
+    const sb_spi_record_t s2[3] = { spi(0x10, 1, 2, 10, 8), spi(0x10, 3, 4, 20, 8), spi(0x10 | 0x40, 5, 6, 30, 8) };
+    len = sb_spi_encode_frame(out, 244, sa, s2, 2, 0, false, true, 0, &packed);
+    CHECK(packed == 2 && seg_statuses(out, len, 0x22, st, 64) == 1 && st[0] == 0x10);
+    len = sb_spi_encode_frame(out, 244, sa, &s2[2], 1, 0, false, false, 0, &packed);
+    CHECK(packed == 1 && seg_statuses(out, len, 0x22, st, 64) == 1 && st[0] == 0x88);
+    check_decodes(out, len);
+
+    // T4: STOP-only record after an idle-flushed transaction: zero-byte continuation.
+    sb_seg_init(&a, SB_SEG_I2C);
+    const sb_i2c_record_t q[3] = { i2c(0x94, 0xA0, 1), i2c(0x14, 0x11, 2), i2c(0x20, 0, 50) };
+    len = sb_i2c_encode_frame(out, 244, &a, q, 2, 0, false, true, &packed);
+    CHECK(seg_statuses(out, len, 0x13, st, 64) == 1 && st[0] == 0x11);
+    len = sb_i2c_encode_frame(out, 244, &a, &q[2], 1, 0, false, false, &packed);
+    const uint8_t t4_exp[] = {0x00,0x00,0xFF,0x00,0x00,0x00,11, 0x14,4,50,0,0,0, 0x12,0, 0x13,1,0x84};
+    check_bytes("I2C STOP-only continuation", out, len, t4_exp, sizeof(t4_exp));
+
+    // rSTART after an idle-flushed (cont_next) segment: an empty cont_prev group closes the
+    // continuation, then the rSTART segment starts clean with its address.
+    sb_seg_init(&a, SB_SEG_I2C);
+    const sb_i2c_record_t w[2] = { i2c(0x94, 0xA0, 100), i2c(0x14, 0x00, 190) };
+    len = sb_i2c_encode_frame(out, 244, &a, w, 2, 0, false, true, &packed);
+    CHECK(seg_statuses(out, len, 0x13, st, 64) == 1 && st[0] == 0x11);
+    const sb_i2c_record_t rs[2] = { i2c(0x54, 0xA1, 30000), i2c(0x30, 0x55, 30090) };
+    len = sb_i2c_encode_frame(out, 244, &a, rs, 2, 0, false, false, &packed);
+    const uint8_t rs_exp[] = {0x00,0x00,0xFF,0x00,0x00,0x00,29,
+        0x14,4,0x30,0x75,0,0, 0x12,0, 0x13,1,0x80,
+        0x14,4,0x30,0x75,0,0, 0x10,1,0xA1, 0x11,1,0x55, 0x12,1,0x01, 0x13,1,0x06};
+    check_bytes("I2C close group before rSTART", out, len, rs_exp, sizeof(rs_exp));
+    check_decodes(out, len);
+
+    // CS fall (with dropped) after a mid-CS idle flush: SPI close group, then a clean segment.
+    sb_seg_init(sa, SB_SEG_SPI);
+    len = sb_spi_encode_frame(out, 244, sa, s2, 1, 0, false, true, 2, &packed);
+    CHECK(seg_statuses(out, len, 0x22, st, 64) == 1 && st[0] == (0x10 | 0x02));
+    const sb_spi_record_t cs[1] = { spi(0x80 | 0x40 | 0x10 | SB_REC_DROPPED, 7, 8, 40, 8) };
+    len = sb_spi_encode_frame(out, 244, sa, cs, 1, 0, false, false, 2, &packed);
+    CHECK(seg_statuses(out, len, 0x22, st, 64) == 2 && st[0] == (0x80 | 0x02) && st[1] == (0x04 | 0x08 | 0x20 | 0x02));
+    check_decodes(out, len);
+
+    // Property: random I2C / SPI streams with random idle flushes and tiny MTUs; across all
+    // notifications every cont_next group is immediately followed by a cont_prev group, a
+    // cont_prev group never starts at START / rSTART / cs_start, and no record is lost.
+    for (unsigned proto = 0; proto < 2u; proto++) {
+        uint32_t rng = 0x12345678u + proto;
+        static sb_seg_asm_t pa;
+        sb_seg_init(&pa, proto == 0u ? SB_SEG_I2C : SB_SEG_SPI);
+        const uint8_t st_type = proto == 0u ? 0x13 : 0x22;
+        const uint8_t cn = 0x10, cp = 0x80, startbits = proto == 0u ? 0x03 : 0x04;
+        bool owe = false;
+        unsigned bad = 0, groups = 0;
+        size_t bytes_in = 0, bytes_out = 0;
+        for (unsigned it = 0; it < 4000u; it++) {
+            rng = rng * 1103515245u + 12345u;
+            const unsigned k = (rng >> 16) % 6u;
+            static sb_i2c_record_t ir[8];
+            static sb_spi_record_t sr[8];
+            const size_t cnt = 1u + ((rng >> 8) % 4u);
+            for (size_t j = 0; j < cnt; j++) {
+                rng = rng * 1103515245u + 12345u;
+                const unsigned e = (rng >> 16) % 16u;
+                uint8_t fl = 0x10;
+                if (proto == 0u) {
+                    if (e == 0) fl |= 0x80; else if (e == 1) fl |= 0x40; else if (e == 2) fl |= 0x20;
+                    else if (e == 3) fl |= 0x02; else if (e == 4) fl |= SB_REC_DROPPED;
+                    else if (e == 5) fl |= 0x80 | SB_REC_DROPPED;
+                    ir[j] = i2c(fl, (uint8_t)e, it * 100u + (uint32_t)j);
+                } else {
+                    if (e == 0) fl |= 0x80; else if (e == 1) fl |= 0x40; else if (e == 2) fl |= SB_REC_DROPPED;
+                    else if (e == 3) fl |= 0x80 | SB_REC_DROPPED; else if (e == 4) fl |= 0x80 | 0x40;
+                    sr[j] = spi(fl, (uint8_t)e, 0, it * 100u + (uint32_t)j, 8);
+                }
+            }
+            bytes_in += cnt;
+            const size_t mtu = (k == 0u) ? SB_SEG_FRAME_MIN_LEN : (k == 1u ? 40u : 244u);
+            const bool flush = ((rng >> 4) % 3u) == 0u;
+            size_t off = 0;
+            for (unsigned guard = 0; off < cnt && guard < 32u; guard++) {
+                len = (proto == 0u) ? sb_i2c_encode_frame(out, mtu, &pa, &ir[off], cnt - off, 0, false, flush, &packed)
+                                    : sb_spi_encode_frame(out, mtu, &pa, &sr[off], cnt - off, 0, false, flush, 1, &packed);
+                off += packed;
+                if (len == 0u) continue;
+                if (!v3_decode(out, len, NULL, NULL, NULL, 0)) bad++;
+                for (size_t i = SB_WIRE_HEADER_LEN; i + 2u <= len; i += 2u + out[i + 1u]) {
+                    if (out[i] == (proto == 0u ? 0x11 : 0x20)) bytes_out += out[i + 1u];
+                    if (proto == 0u && out[i] == 0x10) bytes_out += 1u;
+                    if (out[i] != st_type) continue;
+                    const uint8_t v = out[i + 2u];
+                    groups++;
+                    if (owe != ((v & cp) != 0u)) bad++;
+                    if ((v & cp) != 0u && (v & startbits) != 0u) bad++;
+                    owe = (v & cn) != 0u;
+                }
+            }
+        }
+        // Drain: flush whatever is open.
+        len = (proto == 0u) ? sb_i2c_encode_frame(out, 244, &pa, NULL, 0, 0, false, true, &packed)
+                            : sb_spi_encode_frame(out, 244, &pa, NULL, 0, 0, false, true, 1, &packed);
+        for (size_t i = SB_WIRE_HEADER_LEN; len > 0u && i + 2u <= len; i += 2u + out[i + 1u]) {
+            if (out[i] == (proto == 0u ? 0x11 : 0x20)) bytes_out += out[i + 1u];
+            if (proto == 0u && out[i] == 0x10) bytes_out += 1u;
+            if (out[i] == st_type) {
+                if (owe != ((out[i + 2u] & cp) != 0u)) bad++;
+                owe = (out[i + 2u] & cn) != 0u;
+            }
+        }
+        CHECK(bad == 0u && groups > 1000u && bytes_out == bytes_in);
+        if (bad != 0u || bytes_out != bytes_in) {
+            printf("  cont pairing property proto %u: %u violations, %u groups, bytes %zu in / %zu out\n",
+                   proto, bad, groups, bytes_in, bytes_out);
+        }
+    }
+}
+
+// Fix 7: data notifications keep their protocol byte before SET_MODE (MCU err FF); the
+// heartbeat is valid after selection too and then carries the real MCU bits.
+static void test_header_selection_rules(void)
+{
+    uint8_t pkt[SB_WIRE_MAX_FRAME_LEN];
+    const sb_wire_status_t status = {.battery_pct = 80, .fpga_errors = 0x20, .mcu_errors = 0x10};
+
+    CHECK(sb_wire_write_header(pkt, 9, SB_BUS_UART, SB_WIRE_FLAG_DROPPED));
+    pkt[7] = 0x52; pkt[8] = 0x00;
+    CHECK(sb_wire_prepare_notification(pkt, 9, false, &status));
+    const uint8_t before_sel[] = {0x00,0x00,80,0x20,0xFF,0x04,0x02,0x52,0x00};
+    check_bytes("data before SET_MODE", pkt, 9, before_sel, sizeof(before_sel));
+
+    CHECK(sb_wire_write_header(pkt, 7, SB_BUS_NONE, 0));
+    CHECK(sb_wire_prepare_notification(pkt, 7, false, &status) && pkt[4] == 0xFF && pkt[5] == 0xFF && pkt[6] == 0);
+    CHECK(sb_wire_write_header(pkt, 7, SB_BUS_NONE, 0));
+    CHECK(sb_wire_prepare_notification(pkt, 7, true, &status));
+    const uint8_t hb_sel[] = {0x00,0x00,80,0x20,0x10,0xFF,0x00};
+    check_bytes("heartbeat after SET_MODE", pkt, 7, hb_sel, sizeof(hb_sel));
+
+    // Protocol FF never carries record data.
+    CHECK(sb_wire_write_header(pkt, 9, SB_BUS_NONE, 0));
+    pkt[7] = 0x52; pkt[8] = 0x00;
+    CHECK(!sb_wire_prepare_notification(pkt, 9, true, &status) && !sb_wire_prepare_notification(pkt, 9, false, &status));
+    CHECK(!sb_wire_prepare_notification(pkt, 7, true, NULL));
 }
 
 // ---------------------------------------------------------------------------
@@ -801,7 +1134,7 @@ static void test_wire_header_and_seq(void)
     CHECK(sb_wire_prepare_notification(pkt, 9, true, &status));
     const uint8_t prep[] = {0x00, 0x00, 0x39, 0x01, 0x10, 0x03, 0x02, 0x22, 0x33};
     check_bytes("prepare_notification", pkt, 9, prep, sizeof(prep));
-    CHECK(sb_wire_prepare_notification(pkt, 9, false, &status) && pkt[4] == 0xFF && pkt[5] == 0xFF);
+    CHECK(sb_wire_prepare_notification(pkt, 9, false, &status) && pkt[4] == 0xFF && pkt[5] == 0x03);   // real protocol kept
     pkt[6] = 3;
     CHECK(!sb_wire_apply_status(pkt, 9, &status));   // len mismatch
 
@@ -1026,6 +1359,11 @@ int main(int argc, char **argv)
     test_demux_all_types();
     test_demux_resync();
     test_pipeline();
+    test_loss_flags_not_stale();
+    test_overflow_only();
+    test_spi_mode_change_flushes();
+    test_cont_pairing();
+    test_header_selection_rules();
     test_wire_header_and_seq();
     test_battery_frame();
     test_replay_gate_fails_closed();
@@ -1038,6 +1376,8 @@ int main(int argc, char **argv)
     }
     puts("PASS: record table/decoders, start-byte demux/resync, CAN/UART/DIO-8/counter TLVs, I2C+SPI segments "
          "(ack bitmap, rSTART, partial, cont split at frame-full, idle flush), pipeline order/overflow/refusal/filter, "
-         "7-byte header + seq rule, battery helper, record vector replay");
+         "7-byte header + seq rule, battery helper, record vector replay; review fixes: stale/filtered/mode-change loss "
+         "marks, overflow-only notification, SPI mode-change flush, cont_next/cont_prev pairing (T1/T2/T4, close group, "
+         "property), protocol byte before SET_MODE + selected heartbeat MCU bits");
     return 0;
 }

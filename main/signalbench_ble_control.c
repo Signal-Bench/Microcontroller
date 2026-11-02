@@ -13,6 +13,8 @@
 #define CONTROL_TASK_PRIORITY 6
 #define CONTROL_REPLY_TIMEOUT_MS 2000u
 #define CONTROL_IDLE_TICKS ((TickType_t)((1000u + portTICK_PERIOD_MS - 1u) / portTICK_PERIOD_MS))
+// Heartbeat (contract section 4): when no notification went out for ~1 s, selected or not.
+#define CONTROL_HEARTBEAT_TICKS CONTROL_IDLE_TICKS
 #define CONTROL_RETRY_TICKS ((TickType_t)((10u + portTICK_PERIOD_MS - 1u) / portTICK_PERIOD_MS))
 
 static const char *TAG = "SB_CONTROL";
@@ -46,6 +48,10 @@ static atomic_bool s_reply_pending;
 static uint16_t s_command_handle;
 static uint16_t s_result_handle;
 static uint16_t s_result_cccd_handle;
+// Tick of the last data-characteristic notification (or heartbeat attempt) on this
+// connection. Written by any sender (FPGA task, control worker) and the BT task on
+// connect, read by the control worker; always under s_lock.
+static TickType_t s_last_notify;
 
 static control_state_t control_snapshot(void)
 {
@@ -165,17 +171,53 @@ static void control_execute(const control_command_t *command)
     }
 }
 
+void sb_ble_control_note_notification_sent(void)
+{
+    const TickType_t now = xTaskGetTickCount();
+    portENTER_CRITICAL(&s_lock);
+    s_last_notify = now;
+    portEXIT_CRITICAL(&s_lock);
+}
+
+// Ticks until the heartbeat is due (0 = now); CONTROL_IDLE_TICKS while disconnected.
+static TickType_t control_heartbeat_wait(void)
+{
+    const TickType_t now = xTaskGetTickCount();
+    portENTER_CRITICAL(&s_lock);
+    const bool connected = s_state.connected;
+    const TickType_t elapsed = now - s_last_notify;
+    portEXIT_CRITICAL(&s_lock);
+    if (!connected || s_idle == NULL) {
+        return CONTROL_IDLE_TICKS;
+    }
+    return (elapsed >= CONTROL_HEARTBEAT_TICKS) ? 0 : (TickType_t)(CONTROL_HEARTBEAT_TICKS - elapsed);
+}
+
+// Heartbeat when nothing went out for CONTROL_HEARTBEAT_TICKS, whether or not a protocol
+// is selected (the idle hook builds it; MCU err FF only while nothing is selected). The
+// attempt itself restarts the period, so an unsubscribed client is tried once a second.
+static void control_heartbeat_if_due(void)
+{
+    const TickType_t now = xTaskGetTickCount();
+    bool due = false;
+    portENTER_CRITICAL(&s_lock);
+    if (s_state.connected && (TickType_t)(now - s_last_notify) >= CONTROL_HEARTBEAT_TICKS) {
+        s_last_notify = now;
+        due = true;
+    }
+    portEXIT_CRITICAL(&s_lock);
+    if (due && s_idle != NULL) {
+        s_idle();
+    }
+}
+
 static void control_poll(void)
 {
     control_command_t command;
-    if (xQueueReceive(s_queue, &command, CONTROL_IDLE_TICKS) == pdTRUE) {
+    if (xQueueReceive(s_queue, &command, control_heartbeat_wait()) == pdTRUE) {
         control_execute(&command);
-    } else {
-        const control_state_t state = control_snapshot();
-        if (s_idle != NULL && state.connected && !state.protocol_received) {
-            s_idle();
-        }
     }
+    control_heartbeat_if_due();
 }
 
 static void control_task(void *arg)
@@ -290,8 +332,10 @@ void sb_ble_control_on_event(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
                              const esp_ble_gatts_cb_param_t *param)
 {
     switch (event) {
-    case ESP_GATTS_CONNECT_EVT:
+    case ESP_GATTS_CONNECT_EVT: {
+        const TickType_t now = xTaskGetTickCount();
         portENTER_CRITICAL(&s_lock);
+        s_last_notify = now;   // first heartbeat ~1 s after connecting
         s_state.session++;
         s_state.connected = true;
         s_state.subscribed = false;
@@ -303,6 +347,7 @@ void sb_ble_control_on_event(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
         s_state.result_len = 0;
         portEXIT_CRITICAL(&s_lock);
         break;
+    }
     case ESP_GATTS_DISCONNECT_EVT:
         portENTER_CRITICAL(&s_lock);
         if (s_state.conn_id == param->disconnect.conn_id) {

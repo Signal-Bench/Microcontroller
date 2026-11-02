@@ -81,23 +81,40 @@ static inline bool sb_wire_apply_status(uint8_t *out, size_t frame_len,
     return true;
 }
 
-// Before selection, forward captured values with unknown protocol and the FF
-// MCU sentinel. After selection, retain the encoder's actual protocol; an old
-// unselected heartbeat must not be sent after a command has completed.
+// Protocol FF (none) carries nothing (heartbeat, len 0) or only the Overflow TLV (the
+// pipeline's overflow-only notification while nothing / "all" is selected).
+static inline bool sb_wire_none_payload_ok(const uint8_t *out, size_t frame_len)
+{
+    return frame_len == SB_WIRE_HEADER_LEN ||
+           (frame_len == SB_WIRE_HEADER_LEN + SB_WIRE_OVERFLOW_TLV_LEN &&
+            out[SB_WIRE_HEADER_LEN] == SB_WIRE_TLV_OVERFLOW && out[SB_WIRE_HEADER_LEN + 1u] == 2u);
+}
+
+// Final header fix-up in the send path (contract section 4, clarified 2026-11-01):
+//   - data notifications keep their real protocol byte, before SET_MODE too;
+//   - MCU err is FF while no protocol is selected (whole-byte sentinel), whatever the
+//     protocol byte; once selected it carries the current MCU error bits (plus the
+//     encoder's FRAME_LOSS), for data and for the protocol-FF heartbeat alike.
 static inline bool sb_wire_prepare_notification(uint8_t *out, size_t frame_len,
                                                 bool protocol_received,
                                                 const sb_wire_status_t *status)
 {
-    if (out == NULL || frame_len < SB_WIRE_HEADER_LEN ||
-        (protocol_received && out[SB_WIRE_PROTOCOL_OFFSET] == SB_BUS_NONE)) {
+    if (out == NULL || status == NULL || frame_len < SB_WIRE_HEADER_LEN) {
+        return false;
+    }
+    const uint8_t protocol = out[SB_WIRE_PROTOCOL_OFFSET];
+    if (protocol == SB_BUS_NONE && !sb_wire_none_payload_ok(out, frame_len)) {
         return false;
     }
     if (!sb_wire_apply_status(out, frame_len, status)) {
         return false;
     }
     if (!protocol_received) {
-        out[SB_WIRE_PROTOCOL_OFFSET] = SB_BUS_NONE;
         out[SB_WIRE_MCU_ERR_OFFSET] = SB_MCU_ERROR_NO_PROTOCOL;
+    } else if (protocol == SB_BUS_NONE) {
+        // apply_status wrote the FF sentinel; selected: the real bits instead.
+        out[SB_WIRE_MCU_ERR_OFFSET] = (uint8_t)(status->mcu_errors |
+            (frame_len > SB_WIRE_HEADER_LEN ? SB_MCU_ERROR_FRAME_LOSS : 0u));
     }
     return true;
 }

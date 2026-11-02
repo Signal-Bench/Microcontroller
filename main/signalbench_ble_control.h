@@ -12,6 +12,8 @@
 #define SB_CONTROL_QUEUE_DEPTH 8u
 #define SB_CONTROL_RESULT_LEN SB_CTL_MAX_REPLY_LEN
 
+// Heartbeat hook: called on the control worker when no notification went out on the data
+// characteristic for ~1 s (selected or not). It sends the protocol-FF, len-0 heartbeat.
 typedef void (*sb_control_idle_fn)(void);
 typedef void (*sb_control_poweroff_fn)(uint8_t outcome);
 
@@ -27,3 +29,6 @@ void sb_ble_control_set_handles(uint16_t command, uint16_t result, uint16_t resu
 void sb_ble_control_on_event(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
                              const esp_ble_gatts_cb_param_t *param);
 bool sb_ble_control_reply_pending(void);
+// Every notification accepted on the data characteristic (data or heartbeat) restarts the
+// heartbeat period. Any task.
+void sb_ble_control_note_notification_sent(void);

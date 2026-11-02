@@ -99,6 +99,9 @@ static size_t seg_bytes(const sb_seg_asm_t *a, size_t m)
     return nb;
 }
 
+// A continuation (cont_prev) never starts at a START: a START / CS fall that follows a
+// cont_next segment is preceded by an empty closing group (emit_close), so the two never
+// share a segment.
 static bool seg_starts_at_start(const sb_seg_asm_t *a, size_t m)
 {
     return m > 0u && !a->cont_prev && (a->pend[0].ev & (SB_SEG_EV_BEGIN | SB_SEG_EV_RSTART)) != 0u;
@@ -247,6 +250,54 @@ static size_t emit(sb_seg_asm_t *a, size_t m, bool cont_next, uint8_t spi_mode,
     return k;
 }
 
+// Closing group of an owed continuation: a segment was written with cont_next (idle flush
+// or partial byte while the transaction / CS assertion was open) and the next record
+// (re)starts a transaction (START, rSTART, CS fall) instead of continuing it. The status
+// byte already sent cannot be taken back, so the continuation is closed by an empty group
+// carrying only cont_prev: every cont_next has exactly one matching cont_prev, and the
+// new segment still starts clean (START/rSTART bit, I2C address TLV, no cont_prev).
+//   I2C: 14 04 <ts> 12 00 13 01 80        SPI: 23 04 <ts> 20 00 21 00 22 01 <80|mode>
+// ts = the restarting record's timestamp (where the earlier transaction was seen to end).
+#define I2C_CLOSE_GROUP_LEN  (TS_TLV_LEN + 2u + STATUS_TLV_LEN)
+#define SPI_CLOSE_GROUP_LEN  (TS_TLV_LEN + 2u + 2u + STATUS_TLV_LEN)
+
+static size_t close_group_len(const sb_seg_asm_t *a)
+{
+    return (a->proto == SB_SEG_I2C) ? I2C_CLOSE_GROUP_LEN : SPI_CLOSE_GROUP_LEN;
+}
+
+static size_t emit_close(sb_seg_asm_t *a, uint32_t ts, uint8_t spi_mode, uint8_t *out)
+{
+    size_t k = 0u;
+
+    if (a->proto == SB_SEG_I2C) {
+        out[k++] = SB_TLV_I2C_TIMESTAMP;
+        out[k++] = 4u;
+        put_le32(&out[k], ts);
+        k += 4u;
+        out[k++] = SB_TLV_I2C_ACK;
+        out[k++] = 0u;
+        out[k++] = SB_TLV_I2C_STATUS;
+        out[k++] = 1u;
+        out[k++] = SB_I2C_ST_CONT_PREV;
+    } else {
+        out[k++] = SB_TLV_SPI_TIMESTAMP;
+        out[k++] = 4u;
+        put_le32(&out[k], ts);
+        k += 4u;
+        out[k++] = SB_TLV_SPI_MOSI;
+        out[k++] = 0u;
+        out[k++] = SB_TLV_SPI_MISO;
+        out[k++] = 0u;
+        out[k++] = SB_TLV_SPI_STATUS;
+        out[k++] = 1u;
+        out[k++] = (uint8_t)(SB_SPI_ST_CONT_PREV | (spi_mode & SB_SPI_ST_MODE_MASK));
+    }
+    a->cont_prev = false;
+    a->active = false;
+    return k;
+}
+
 static void put_le16(uint8_t *p, uint16_t v)
 {
     p[0] = (uint8_t)(v & 0xFFu);
@@ -322,9 +373,18 @@ static size_t seg_encode_frame(uint8_t *out, size_t out_max, sb_seg_asm_t *a,
             len += emit(a, a->npend, true, spi_mode, &out[len], &dropped);
             groups++;
         }
-        if (a->npend == 0u && boundary) {
-            a->cont_prev = false;
+        if (a->npend == 0u && a->cont_prev && (e.ev & (SB_SEG_EV_BEGIN | SB_SEG_EV_RSTART)) != 0u) {
+            // A cont_next segment is owed its continuation, but e restarts: close it.
+            if (len + close_group_len(a) > out_max) {
+                full = true;
+                break;
+            }
+            len += emit_close(a, e.ts, spi_mode, &out[len]);
+            groups++;
         }
+        // Otherwise a continuation keeps cont_prev even when e carries the dropped bit:
+        // records were lost inside the open transaction, which the segment still continues
+        // (status cont_prev | dropped).
         a->pend[a->npend] = e;
         if (len + group_len(a, (size_t)a->npend + 1u) > out_max) {
             if (a->npend > 0u) {
@@ -337,9 +397,11 @@ static size_t seg_encode_frame(uint8_t *out, size_t out_max, sb_seg_asm_t *a,
         }
         a->npend++;
         consumed++;
-        if ((e.ev & (SB_SEG_EV_BEGIN | SB_SEG_EV_RSTART)) != 0u) {
-            a->active = true;
-        }
+        // Open until STOP / timeout / CS rise. Any record opens it, not only START / CS
+        // fall: a capture that starts in the middle of a transaction / CS assertion has
+        // pending bytes without a start, and an idle flush of those must say cont_next so
+        // the rest (and its STOP / CS rise) arrives as a cont_prev continuation.
+        a->active = true;
         if ((e.ev & (SB_SEG_EV_END | SB_SEG_EV_TIMEOUT)) != 0u) {
             len += emit(a, a->npend, false, spi_mode, &out[len], &dropped);
             groups++;

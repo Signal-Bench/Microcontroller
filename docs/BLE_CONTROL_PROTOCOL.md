@@ -101,9 +101,10 @@ firmware keeps resending the config block every 100 ms until the echo matches an
 FPGA error `08` after 10 unconfirmed tries.
 
 On boot and a new connection, no selection has been received. Capture packets
-keep protocol `FF` and MCU error `FF` ("no data type protocol received"), while
-retaining real length and payload bytes. A header-only default heartbeat also
-repeats once per second. Unknown-protocol data is opaque to the receiver.
+keep their real protocol byte, length and payload, with MCU error `FF` ("no data type
+protocol received"). A header-only heartbeat (protocol `FF`, `len` 0) is sent whenever
+nothing else went out for about 1 s, selected or not; its MCU error is `FF` only while
+nothing is selected.
 
 A successful SET_MODE installs a forwarding filter. Only packets whose actual
 source protocol matches are sent. Other packets/queued record kinds are consumed

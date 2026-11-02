@@ -484,21 +484,24 @@ static void cfg_init_once(void)
     taskEXIT_CRITICAL(&s_cfg_lock);
 }
 
-// SPI task: send the block when due (change, resync, or unconfirmed for 100 ms).
+// SPI task: send the block when due (change, resync, or unconfirmed for 100 ms). The
+// block and its request number are snapshotted together; a request that lands during
+// the transfer is not marked sent (sb_fpga_cfg_sm_sent ignores a stale req).
 static void cfg_service(void)
 {
     uint8_t block[SB_CFG_BLOCK_LEN];
+    uint32_t req = 0u;
     bool due;
 
     taskENTER_CRITICAL(&s_cfg_lock);
-    due = sb_fpga_cfg_sm_due(&s_cfg, now_ms()) && sb_fpga_cfg_sm_block(&s_cfg, block) == SB_CFG_BLOCK_LEN;
+    due = sb_fpga_cfg_sm_due(&s_cfg, now_ms()) && sb_fpga_cfg_sm_block(&s_cfg, block, &req) == SB_CFG_BLOCK_LEN;
     taskEXIT_CRITICAL(&s_cfg_lock);
     if (!due) {
         return;
     }
     const esp_err_t err = sb_fpga_spi_send_config(s_fpga_dev, s_spi_mutex, s_tx_buf, block);
     taskENTER_CRITICAL(&s_cfg_lock);
-    sb_fpga_cfg_sm_sent(&s_cfg, now_ms());
+    sb_fpga_cfg_sm_sent(&s_cfg, now_ms(), req);
     taskEXIT_CRITICAL(&s_cfg_lock);
     if (err == ESP_OK) {
         s_stats.cfg_sent++;
@@ -560,9 +563,19 @@ esp_err_t sb_fpga_spi_live_set_uart_baud(uint8_t channel, uint32_t baud, uint32_
     }
     cfg_init_once();
     taskENTER_CRITICAL(&s_cfg_lock);
+    const uint32_t prev = s_cfg.want_baud[channel];
     const uint32_t req = sb_fpga_cfg_sm_set_baud(&s_cfg, channel, baud);
     taskEXIT_CRITICAL(&s_cfg_lock);
-    return cfg_wait(req, timeout_ms);
+    esp_err_t err = cfg_wait(req, timeout_ms);
+    if (err == ESP_ERR_TIMEOUT) {
+        // FAILED must mean nothing changed: put the previous divisor back (new gen),
+        // unless the echo arrived just now.
+        taskENTER_CRITICAL(&s_cfg_lock);
+        const bool done = sb_fpga_cfg_sm_revert_baud(&s_cfg, req, channel, baud, prev);
+        taskEXIT_CRITICAL(&s_cfg_lock);
+        err = done ? ESP_OK : ESP_ERR_TIMEOUT;
+    }
+    return err;
 }
 
 esp_err_t sb_fpga_spi_live_set_spi_cfg(uint8_t spi_cfg, uint32_t timeout_ms)
@@ -575,9 +588,17 @@ esp_err_t sb_fpga_spi_live_set_spi_cfg(uint8_t spi_cfg, uint32_t timeout_ms)
     }
     cfg_init_once();
     taskENTER_CRITICAL(&s_cfg_lock);
+    const uint8_t prev = s_cfg.want.spi_cfg;
     const uint32_t req = sb_fpga_cfg_sm_set_spi_cfg(&s_cfg, spi_cfg);
     taskEXIT_CRITICAL(&s_cfg_lock);
-    return cfg_wait(req, timeout_ms);
+    esp_err_t err = cfg_wait(req, timeout_ms);
+    if (err == ESP_ERR_TIMEOUT) {
+        taskENTER_CRITICAL(&s_cfg_lock);
+        const bool done = sb_fpga_cfg_sm_revert_spi_cfg(&s_cfg, req, spi_cfg, prev);
+        taskEXIT_CRITICAL(&s_cfg_lock);
+        err = done ? ESP_OK : ESP_ERR_TIMEOUT;
+    }
+    return err;
 }
 
 uint32_t sb_fpga_spi_live_get_uart_baud(uint8_t channel)
@@ -687,6 +708,13 @@ static bool io_forwarded(void *ctx, uint8_t protocol)
     return sb_ble_control_transport_forwarded(protocol);
 }
 
+// Overflow-only notification protocol: the selected one, FF when none / all.
+static uint8_t io_selected(void *ctx)
+{
+    (void)ctx;
+    return (uint8_t)sb_ble_control_get_protocol();
+}
+
 // resynced: the stream position jumped (first sync or FPGA restart / ACK_REJECTED).
 // lost: it jumped while we were already synced, so records the FPGA never got an ack
 // for are gone - flag it as a link drop.
@@ -727,6 +755,7 @@ static bool rec_send(void)
         .ready = io_ready,
         .max_len = io_max_len,
         .forwarded = io_forwarded,
+        .selected = io_selected,
         .baud = baud,
         .spi_mode = spi_mode,
     };
@@ -777,6 +806,51 @@ static void rec_log_status_if_due(TickType_t now, TickType_t *last_stats_log)
     *last_stats_log = now;
 }
 
+// Apply a frame's config echo (s_cfg) and tell the pipeline when the FPGA confirmed a
+// new probe_mode (its loss marks belong to the capture that ended).
+static void cfg_take_echo(const sb_fpga_link_frame_t *frame, bool resynced)
+{
+    taskENTER_CRITICAL(&s_cfg_lock);
+    if (resynced) {
+        sb_fpga_cfg_sm_resync(&s_cfg);   // send the config after every (re)sync
+    }
+    const uint8_t mode_before = s_cfg.applied.probe_mode;
+    sb_fpga_cfg_sm_echo(&s_cfg, frame->cfg_gen, frame->cfg_probe_mode);
+    const bool mode_changed = s_cfg.applied.probe_mode != mode_before;
+    taskEXIT_CRITICAL(&s_cfg_lock);
+    if (mode_changed) {
+        sb_rec_pipe_mode_changed(&s_rec);
+    }
+}
+
+// Stream disabled (STREAM_ENABLE 0, power-off quiesce): keep the config path alive so
+// SET_BAUD / SET_SPI_CFG still confirm. One short 0x5C read per cycle, peeked: the link
+// position is not advanced, so its control block re-acks the same point as the last real
+// read (nothing is freed that was not delivered) and the FPGA resends the peeked samples
+// once the stream is enabled again. No records are parsed, delivered or counted.
+#define SB_FPGA_SPI_PEEK_LEN 32u
+_Static_assert(SB_FPGA_SPI_PEEK_LEN % 4u == 0u && SB_FPGA_SPI_PEEK_LEN >= SB_FPGA_LINK_OVERHEAD + 2u &&
+               SB_FPGA_SPI_PEEK_LEN <= CONFIG_SIGNALBENCH_FPGA_SPI_READ_BYTES,
+               "peek read must be a DMA-sized frame that fits the buffers");
+
+static void cfg_poll_while_disabled(void)
+{
+    sb_fpga_link_frame_t frame;
+
+    cfg_service();
+    sb_fpga_link_build_ctrl(&s_link, s_tx_buf, SB_FPGA_SPI_PEEK_LEN);
+    const esp_err_t err = fpga_spi_exchange(s_tx_buf, s_rx_buf, SB_FPGA_SPI_PEEK_LEN);
+    if (err != ESP_OK) {
+        s_stats.spi_errors++;
+        return;
+    }
+    s_stats.transactions++;
+    s_stats.bytes_clocked += SB_FPGA_SPI_PEEK_LEN;
+    if (sb_fpga_link_peek(&s_link, s_rx_buf, SB_FPGA_SPI_PEEK_LEN, &frame) == SB_FPGA_LINK_OK) {
+        cfg_take_echo(&frame, false);
+    }
+}
+
 // One framed read per iteration:
 //   1. Send the config block if due (its own CS transaction).
 //   2. If nothing is queued: build the control block (acknowledging everything
@@ -802,15 +876,20 @@ static void fpga_spi_rec_task(void *arg)
             return;
         }
 
-        if (!s_enable) {
-            vTaskDelay(SB_MS_TO_TICKS_CEIL(20));
+        // Both DMA buffers: TX alone can fail while RX succeeded (and vice versa).
+        if ((s_rx_buf == NULL || s_tx_buf == NULL) &&
+            (sb_fpga_spi_live_init_bus() != ESP_OK || !alloc_dma_buffers())) {
+            ESP_LOGW(TAG, "FPGA SPI bus or DMA buffers unavailable, retrying");
+            vTaskDelay(SB_MS_TO_TICKS_CEIL(1000));
             last_wake = xTaskGetTickCount();
             continue;
         }
 
-        if (s_rx_buf == NULL && (sb_fpga_spi_live_init_bus() != ESP_OK || !alloc_dma_buffers())) {
-            ESP_LOGW(TAG, "FPGA SPI bus or DMA buffers unavailable, retrying");
-            vTaskDelay(SB_MS_TO_TICKS_CEIL(1000));
+        sb_rec_pipe_set_ready(&s_rec, output_ready());
+
+        if (!s_enable) {
+            cfg_poll_while_disabled();
+            vTaskDelay(SB_MS_TO_TICKS_CEIL(20));
             last_wake = xTaskGetTickCount();
             continue;
         }
@@ -844,19 +923,15 @@ static void fpga_spi_rec_task(void *arg)
             if (sb_fpga_link_process(&s_link, s_rx_buf, SB_FPGA_SPI_READ_LEN, &frame) == SB_FPGA_LINK_OK) {
                 read_again = frame.full;
                 const bool jumped = s_link.stats.resyncs != resyncs_before;
-                taskENTER_CRITICAL(&s_cfg_lock);
-                if (!was_synced || jumped) {
-                    sb_fpga_cfg_sm_resync(&s_cfg);   // send the config after every (re)sync
-                }
-                sb_fpga_cfg_sm_echo(&s_cfg, frame.cfg_gen, frame.cfg_probe_mode);
-                taskEXIT_CRITICAL(&s_cfg_lock);
+                cfg_take_echo(&frame, !was_synced || jumped);
                 if (!raw_console_dump_enabled()) {
                     rec_ingest(&frame, !was_synced || jumped, was_synced && jumped);
                 }
             }
         }
 
-        if ((sb_rec_pipe_queued(&s_rec) > 0 || sb_rec_pipe_pending(&s_rec) > 0) && !rec_send()) {
+        // has_work includes FPGA drops with no records to carry them (overflow-only).
+        if (sb_rec_pipe_has_work(&s_rec) && !rec_send()) {
             s_stats.tx_failures++;
             read_again = false;
         }

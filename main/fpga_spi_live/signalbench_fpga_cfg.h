@@ -108,14 +108,28 @@ void sb_fpga_cfg_sm_resync(sb_fpga_cfg_sm_t *sm);
 // Should the block be sent now? (a change / resync, or unconfirmed for >= 100 ms)
 bool sb_fpga_cfg_sm_due(const sb_fpga_cfg_sm_t *sm, uint32_t now_ms);
 
-// Encode `want` for sending. Returns SB_CFG_BLOCK_LEN.
-size_t sb_fpga_cfg_sm_block(const sb_fpga_cfg_sm_t *sm, uint8_t out[SB_CFG_BLOCK_LEN]);
+// Encode `want` for sending. Returns SB_CFG_BLOCK_LEN. *req (optional) = the request
+// number of the encoded block, to hand back to sb_fpga_cfg_sm_sent().
+size_t sb_fpga_cfg_sm_block(const sb_fpga_cfg_sm_t *sm, uint8_t out[SB_CFG_BLOCK_LEN], uint32_t *req);
 
-// A send attempt finished (transmitted or SPI error alike: both count as a try).
-void sb_fpga_cfg_sm_sent(sb_fpga_cfg_sm_t *sm, uint32_t now_ms);
+// A send attempt of the block for request `req` finished (transmitted or SPI error alike:
+// both count as a try). The block is encoded under the caller's lock but sent outside
+// it, so a change request can land in between: then the block on the wire is already
+// stale, and this call leaves send_now / tries alone so the new config goes out next.
+void sb_fpga_cfg_sm_sent(sb_fpga_cfg_sm_t *sm, uint32_t now_ms, uint32_t req);
 
-// Echo bytes 3-4 of a valid 0x5C read frame.
+// Echo bytes 3-4 of a valid 0x5C read frame. gen 0 = the FPGA is at its reset config
+// (power-up / reconfiguration, or pre-v3 gateware): `applied` / applied_baud fall back
+// to the reset defaults until our block is confirmed again.
 void sb_fpga_cfg_sm_echo(sb_fpga_cfg_sm_t *sm, uint8_t gen, uint8_t probe_mode);
+
+// Roll back a SET_BAUD / SET_SPI_CFG request that was not confirmed in time, so a FAILED
+// reply means nothing changed: the field returns to `prev_*` (a new generation) unless a
+// later request already replaced the value this one set. Returns true when request `req`
+// was confirmed after all (keep it; report OK), false when it was rolled back.
+bool sb_fpga_cfg_sm_revert_baud(sb_fpga_cfg_sm_t *sm, uint32_t req, uint8_t channel,
+                                uint32_t req_baud, uint32_t prev_baud);
+bool sb_fpga_cfg_sm_revert_spi_cfg(sb_fpga_cfg_sm_t *sm, uint32_t req, uint8_t req_cfg, uint8_t prev_cfg);
 
 // FPGA error 0x08 CONTROL: unconfirmed after SB_CFG_MAX_TRIES sends.
 bool sb_fpga_cfg_sm_error(const sb_fpga_cfg_sm_t *sm);

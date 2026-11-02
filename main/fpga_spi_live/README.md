@@ -108,8 +108,17 @@ then encode in the order CAN, UART, DIO-8, counter, I2C, SPI, one protocol per
 notification, as many groups as the MTU allows (at most 244 bytes). I2C and SPI keep
 an open segment between reads (`signalbench_seg_encoder.c`); it is written at
 STOP/CS rise, rSTART, timeout, a dropped record, a full notification (with
-`cont_next`/`cont_prev`) or after 10 ms without a new record of that type. The pipeline
-is pure C and the host tests and the vector generator run the same code.
+`cont_next`/`cont_prev`) or after 10 ms without a new record of that type; every
+`cont_next` gets exactly one `cont_prev` (an empty closing group when a START follows an
+idle-flushed open segment). A confirmed CPOL/CPHA change writes the open SPI segment
+with its old mode first. FPGA drops with nothing to ride on go out as an overflow-only
+notification. The pipeline is pure C and the host tests and the vector generator run the
+same code.
+
+While the stream is disabled the SPI task still sends the config block and does one
+32-byte 0x5C read per 20 ms cycle, peeked (`sb_fpga_link_peek`): the echo confirms
+SET_BAUD / SET_SPI_CFG, but the link position does not move, so nothing is acked that was
+not delivered and the FPGA resends those samples once the stream is enabled.
 
 Backpressure: the next SPI read - and with it the ack that lets the FPGA free these
 records - is issued only when BLE has accepted every queued record; a refused

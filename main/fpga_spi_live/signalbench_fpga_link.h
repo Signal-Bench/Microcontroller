@@ -104,3 +104,11 @@ void sb_fpga_link_build_ctrl(const sb_fpga_link_t *link, uint8_t *tx, size_t rea
 // re-acknowledges the same point and the FPGA resends.
 sb_fpga_link_result_t sb_fpga_link_process(sb_fpga_link_t *link, const uint8_t *rx, size_t read_len,
                                            sb_fpga_link_frame_t *frame);
+
+// Check one received read like sb_fpga_link_process() and fill *frame (config echo,
+// status, payload view), but leave the link untouched: position, ack and statistics stay
+// as they were, so the next control block acknowledges the same point and the FPGA
+// resends every sample of this frame. Used for the config-echo read while the record
+// stream is disabled: nothing is delivered and nothing is acked away.
+sb_fpga_link_result_t sb_fpga_link_peek(const sb_fpga_link_t *link, const uint8_t *rx, size_t read_len,
+                                        sb_fpga_link_frame_t *frame);

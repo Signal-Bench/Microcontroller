@@ -19,7 +19,16 @@
 // Loss accounting: records the FPGA dropped before framing (frame header `dropped`
 // delta) accumulate into the Overflow TLV 0x03 of the next notification of any protocol
 // that is actually sent; a link resync that lost data marks every protocol's next
-// notification as lossy (header error bits).
+// notification as lossy (header error bits). If drops are pending and a send pass writes
+// nothing else (and no open I2C/SPI segment is left to carry them), one overflow-only
+// notification is sent: header + TLV 03 only, protocol = the selected protocol
+// (io->selected, 00..04), or protocol FF when nothing / "all" is selected (FF is the
+// only protocol byte that does not attribute the loss to one bus).
+// Stale loss is not reported: when the subscriber becomes ready again (sb_rec_pipe_set_ready
+// false -> true) pending drops and link-drop bits are folded into stats.loss_unreported
+// and cleared; a protocol whose records are consumed by the forwarding filter has its
+// link-drop bit cleared; sb_rec_pipe_mode_changed() clears every link-drop bit (the loss
+// belonged to the capture that just ended; pending Overflow counts are still reported).
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -74,6 +83,8 @@ typedef struct {
     uint32_t mtu_too_small;             // a notification could not hold one group
     uint32_t notifications;             // notifications accepted by tx
     uint32_t fpga_dropped_total;        // FPGA-dropped records seen this session
+    uint32_t overflow_only;             // overflow-only notifications accepted by tx
+    uint32_t loss_unreported;           // drops / link-drop events cleared as stale (no client, new client)
 } sb_rec_pipe_stats_t;
 
 typedef struct {
@@ -86,8 +97,11 @@ typedef struct {
     size_t (*max_len)(void *ctx);
     // SET_MODE forwarding filter: may notifications of this protocol be sent?
     bool (*forwarded)(void *ctx, uint8_t protocol);
+    // Selected protocol for an overflow-only notification: 00..04, or 0xFF when nothing or
+    // "all" is selected. NULL = 0xFF.
+    uint8_t (*selected)(void *ctx);
     const uint32_t *baud;               // live configured baud per UART channel [4]
-    uint8_t spi_mode;                   // live spi_cfg bits 1..0 (CPOL<<1 | CPHA)
+    uint8_t spi_mode;                   // FPGA-confirmed spi_cfg bits 1..0 (CPOL<<1 | CPHA)
 } sb_rec_pipe_io_t;
 
 typedef struct {
@@ -106,6 +120,8 @@ typedef struct {
     uint32_t last_seg_ms[2];            // last ingest time of I2C (0) / SPI (1) records
     uint32_t drop_records;              // FPGA drops not yet reported in an Overflow TLV
     uint8_t link_dropped;               // bit (1 << protocol): loss since that protocol's last notification
+    bool was_ready;                     // subscriber state at the last set_ready / send
+    uint8_t spi_mode;                   // spi_cfg bits 1..0 the open SPI segment was captured under
     sb_rec_pipe_stats_t stats;
     uint8_t tx[SB_WIRE_MAX_FRAME_LEN];
 } sb_rec_pipe_t;
@@ -128,10 +144,24 @@ size_t sb_rec_pipe_queued(const sb_rec_pipe_t *p);
 size_t sb_rec_pipe_pending(const sb_rec_pipe_t *p);
 
 // Encode and send everything queued, plus any I2C/SPI segment idle for
-// SB_SEG_IDLE_FLUSH_MS at now_ms. Returns false when io->tx refused a notification or a
+// SB_SEG_IDLE_FLUSH_MS at now_ms. When io->spi_mode differs from the mode the open SPI
+// segment was captured under, that segment is written first with its old mode. Returns false when io->tx refused a notification or a
 // notification could not hold one group (stats.mtu_too_small); nothing unsent is lost.
 // When io->ready() is false everything queued and pending is discarded (stats.no_client).
 bool sb_rec_pipe_send(sb_rec_pipe_t *p, uint32_t now_ms, const sb_rec_pipe_io_t *io);
 
 // Discard everything queued and pending (no subscriber). Counted in stats.no_client.
 void sb_rec_pipe_discard(sb_rec_pipe_t *p);
+
+// Subscriber state, called by the owner at the top of every cycle, before the read is
+// ingested (sb_rec_pipe_discard also marks it not ready). On false -> true, pending drops
+// and link-drop bits describe a time nobody could receive and are cleared (counted in
+// stats.loss_unreported); drops ingested after the call are this subscriber's and are
+// reported. A fresh pipeline counts as ready.
+void sb_rec_pipe_set_ready(sb_rec_pipe_t *p, bool ready);
+
+// The FPGA confirmed a new probe_mode: clear every protocol's link-drop bit.
+void sb_rec_pipe_mode_changed(sb_rec_pipe_t *p);
+
+// Anything for sb_rec_pipe_send to do: queued or pending records, or unreported drops.
+bool sb_rec_pipe_has_work(const sb_rec_pipe_t *p);

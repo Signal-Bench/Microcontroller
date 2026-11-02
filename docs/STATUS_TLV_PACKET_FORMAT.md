@@ -42,20 +42,25 @@ notification whose TLVs overrun `len` or whose `len` is wrong (FSR-APP-002).
 
 ## Heartbeat and selection
 
-While connected and no protocol has been selected, a header-only heartbeat is sent about
-once per second: protocol `FF`, MCU `FF`, `len` 0, for example `00 00 39 00 FF FF 00`.
-It fits the default ATT MTU. Captured data before selection is also forwarded with
-protocol `FF` and MCU `FF` (the encoder's protocol is masked). After a successful
-`SET_MODE` (see [BLE_CONTROL_PROTOCOL.md](BLE_CONTROL_PROTOCOL.md)) the real protocol code
-is kept and only matching protocols are forwarded (`FF` = all); the heartbeat stops.
-Disconnect restores the unselected state.
+A header-only heartbeat (protocol `FF`, `len` 0) is sent whenever no other notification
+went out for about 1 s, whether or not a protocol is selected, so battery % and error bits
+stay current on a quiet bus. Its MCU err byte is `FF` while nothing is selected
+(`00 00 39 00 FF FF 00`), otherwise the current MCU error bits (`00 00 39 00 10 FF 00`).
+It fits the default ATT MTU. Data notifications always carry their real protocol byte,
+before any `SET_MODE` too; before selection only MCU err `FF` marks the unselected state.
+After a successful `SET_MODE` (see [BLE_CONTROL_PROTOCOL.md](BLE_CONTROL_PROTOCOL.md)) only
+matching protocols are forwarded (`FF` = all). Disconnect restores the unselected state.
 
 ## Overflow (any protocol)
 
 `03 02 <u16 LE>`: records the FPGA lost before framing (growth of the frame header's
 `dropped` count), first TLV, only when nonzero. The count is carried by the next
 notification that is actually sent, whatever its protocol, and cleared only once that
-notification is accepted.
+notification is accepted. When drops are pending and nothing else is sent (no records
+reached the ESP, or all were filtered), an overflow-only notification carries them:
+header + `03 02 <u16>` only, protocol = the selected protocol, or `FF` while nothing or
+"all" is selected. Loss from before the current subscriber became ready (drops and link
+resync marks while nobody could receive) is not reported to it.
 
 ## CAN (`03`) — unchanged
 
@@ -102,6 +107,11 @@ record), a bus timeout, a record with its dropped bit (before it), a partial byt
 notification, or **10 ms with no new I2C record** (idle flush, measured on the ESP clock).
 A segment cut by a full notification or an idle flush while the transaction is still open
 carries `cont_next`; the segment that continues it carries `cont_prev` and has no `10`.
+Every `cont_next` is followed by exactly one `cont_prev` group: the continuation keeps
+`cont_prev` when its first record has the dropped bit (`cont_prev | dropped`), bytes
+captured without their START (capture began mid-transaction) still flush with
+`cont_next`, and if a START / rSTART follows an idle-flushed open segment instead, an
+empty closing group `14 04 <ts> 12 00 13 01 80` precedes the new segment.
 A STOP with no pending byte is a record with `data_valid=0`: it adds no byte (`12 00`
 when the segment has none). A partial byte (`partial`) is carried with the bits received
 (MSB-aligned) and its ACK bit is 0.

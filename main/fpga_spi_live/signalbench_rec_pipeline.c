@@ -19,6 +19,7 @@ void sb_rec_pipe_init(sb_rec_pipe_t *p)
         return;
     }
     memset(p, 0, sizeof(*p));
+    p->was_ready = true;
     sb_link_rec_parser_init(&p->parser);
     sb_seg_init(&p->i2c_asm, SB_SEG_I2C);
     sb_seg_init(&p->spi_asm, SB_SEG_SPI);
@@ -33,6 +34,32 @@ void sb_rec_pipe_resync(sb_rec_pipe_t *p, bool lost)
     if (lost) {
         p->link_dropped = LINK_DROPPED_ALL;
     }
+}
+
+void sb_rec_pipe_set_ready(sb_rec_pipe_t *p, bool ready)
+{
+    if (p == NULL) {
+        return;
+    }
+    if (ready && !p->was_ready) {
+        // New subscriber (or the old one back): loss from before is not its loss.
+        p->stats.loss_unreported += p->drop_records + ((p->link_dropped != 0u) ? 1u : 0u);
+        p->drop_records = 0u;
+        p->link_dropped = 0u;
+    }
+    p->was_ready = ready;
+}
+
+void sb_rec_pipe_mode_changed(sb_rec_pipe_t *p)
+{
+    if (p != NULL) {
+        p->link_dropped = 0u;
+    }
+}
+
+bool sb_rec_pipe_has_work(const sb_rec_pipe_t *p)
+{
+    return p != NULL && (sb_rec_pipe_queued(p) != 0u || sb_rec_pipe_pending(p) != 0u || p->drop_records != 0u);
 }
 
 size_t sb_rec_pipe_queued(const sb_rec_pipe_t *p)
@@ -114,6 +141,8 @@ void sb_rec_pipe_discard(sb_rec_pipe_t *p)
     }
     p->stats.no_client += (uint32_t)sb_seg_discard(&p->i2c_asm);
     p->stats.no_client += (uint32_t)sb_seg_discard(&p->spi_asm);
+    // No subscriber: the next ready send is a (re)connect and clears stale loss.
+    p->was_ready = false;
 }
 
 static size_t out_max_of(const sb_rec_pipe_io_t *io)
@@ -165,6 +194,24 @@ static size_t encode_kind(sb_rec_pipe_t *p, sb_rec_kind_t kind, size_t out_max, 
     }
 }
 
+// Header + Overflow TLV only (no records to carry the pending drops).
+static size_t encode_overflow_only(uint8_t *out, size_t out_max, uint8_t protocol, uint16_t ovf)
+{
+    const size_t len = SB_WIRE_HEADER_LEN + SB_WIRE_OVERFLOW_TLV_LEN;
+    if (ovf == 0u || out_max < len) {
+        return 0u;
+    }
+    out[SB_WIRE_HEADER_LEN] = SB_WIRE_TLV_OVERFLOW;
+    out[SB_WIRE_HEADER_LEN + 1u] = 2u;
+    out[SB_WIRE_HEADER_LEN + 2u] = (uint8_t)(ovf & 0xFFu);
+    out[SB_WIRE_HEADER_LEN + 3u] = (uint8_t)(ovf >> 8);
+    if (!sb_wire_write_header(out, len, protocol, (uint8_t)(SB_WIRE_FLAG_OVERFLOW | SB_WIRE_FLAG_DROPPED))) {
+        return 0u;
+    }
+    out[SB_WIRE_FPGA_ERR_OFFSET] |= SB_FPGA_ERROR_DROPPED;
+    return len;
+}
+
 static void commit(sb_rec_pipe_t *p, sb_rec_kind_t kind, size_t packed)
 {
     p->head[kind] += packed;
@@ -191,6 +238,35 @@ bool sb_rec_pipe_send(sb_rec_pipe_t *p, uint32_t now_ms, const sb_rec_pipe_io_t 
         sb_rec_pipe_discard(p);
         return true;
     }
+    const uint32_t notifications_before = p->stats.notifications;
+
+    if (io->spi_mode != p->spi_mode) {
+        // A confirmed SET_SPI_CFG changed CPOL/CPHA: the open SPI segment was captured
+        // under the old mode, so write it with that mode before anything newer.
+        if (sb_seg_pending(&p->spi_asm) > 0u && io->forwarded != NULL &&
+            !io->forwarded(io->ctx, SB_SPI_TRANSPORT)) {
+            p->stats.filtered += (uint32_t)sb_seg_discard(&p->spi_asm);
+        } else if (sb_seg_pending(&p->spi_asm) > 0u) {
+            const uint16_t ovf = overflow_value(p);
+            const bool ld = (p->link_dropped & (uint8_t)(1u << SB_SPI_TRANSPORT)) != 0u;
+            size_t packed = 0u;
+            p->scratch = p->spi_asm;
+            const size_t len = sb_spi_encode_frame(p->tx, out_max_of(io), &p->scratch, NULL, 0u, ovf, ld,
+                                                   true, p->spi_mode, &packed);
+            if (len == 0u) {
+                p->stats.mtu_too_small++;
+                return false;
+            }
+            if (!io->tx(io->ctx, p->tx, len)) {
+                return false;                  // retried as is, still under the old mode
+            }
+            p->spi_asm = p->scratch;
+            p->stats.notifications++;
+            p->drop_records = (ovf >= p->drop_records) ? 0u : (p->drop_records - ovf);
+            p->link_dropped &= (uint8_t)~(1u << SB_SPI_TRANSPORT);
+        }
+        p->spi_mode = (uint8_t)(io->spi_mode & SB_SPI_ST_MODE_MASK);
+    }
 
     for (size_t oi = 0u; oi < SB_REC_KIND_COUNT; oi++) {
         const sb_rec_kind_t kind = order[oi];
@@ -211,6 +287,9 @@ bool sb_rec_pipe_send(sb_rec_pipe_t *p, uint32_t now_ms, const sb_rec_pipe_io_t 
             if (seg != NULL) {
                 p->stats.filtered += (uint32_t)sb_seg_discard(seg);
             }
+            // The loss mark would otherwise surface on this protocol's first notification
+            // after the filter changes, long after (and unrelated to) the loss.
+            p->link_dropped &= (uint8_t)~(1u << protocol);
             continue;
         }
         for (;;) {
@@ -241,6 +320,28 @@ bool sb_rec_pipe_send(sb_rec_pipe_t *p, uint32_t now_ms, const sb_rec_pipe_io_t 
             if (p->count[kind] == 0u && (seg == NULL || !flush || sb_seg_pending(seg) == 0u)) {
                 break;
             }
+        }
+    }
+
+    if (p->drop_records != 0u && p->stats.notifications == notifications_before &&
+        sb_rec_pipe_pending(p) == 0u) {
+        // Drops with nothing to ride on (no records reached the ESP, or all were filtered).
+        const uint8_t sel = (io->selected != NULL) ? io->selected(io->ctx) : SB_BUS_NONE;
+        const uint8_t protocol = (sel <= SB_UART_TRANSPORT) ? sel : (uint8_t)SB_BUS_NONE;
+        const uint16_t ovf = overflow_value(p);
+        const size_t len = encode_overflow_only(p->tx, out_max_of(io), protocol, ovf);
+        if (len == 0u) {
+            p->stats.mtu_too_small++;
+            return false;
+        }
+        if (!io->tx(io->ctx, p->tx, len)) {
+            return false;
+        }
+        p->stats.notifications++;
+        p->stats.overflow_only++;
+        p->drop_records = (ovf >= p->drop_records) ? 0u : (p->drop_records - ovf);
+        if (protocol <= SB_UART_TRANSPORT) {
+            p->link_dropped &= (uint8_t)~(1u << protocol);
         }
     }
     return true;

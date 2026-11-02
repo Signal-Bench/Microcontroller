@@ -25,8 +25,9 @@ notification has a seven-byte header, then TLVs:
   `04` dropped `08` BLE `10` gauge `20` board `40` frame loss, whole-byte `FF` = no
   protocol selected.
 
-Before selection, protocol and MCU error are `FF` (captured data is still forwarded) and
-a header-only heartbeat (`len` 0) repeats about once per second. Successful SET_MODE
+Before selection, MCU error is `FF` (captured data is still forwarded with its real
+protocol byte). A header-only heartbeat (protocol `FF`, `len` 0) goes out whenever nothing
+else was sent for about 1 s, selected or not. Successful SET_MODE
 filters what reaches BLE and also selects the FPGA probe_mode (SPI, I2C, DIO-8 or
 UART-probe); SET_BAUD and SET_SPI_CFG change the FPGA config at run time. See
 [BLE_CONTROL_PROTOCOL.md](docs/BLE_CONTROL_PROTOCOL.md). Golden vectors:

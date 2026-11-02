@@ -57,9 +57,8 @@ BaseType_t xQueueSend(QueueHandle_t queue, const void *item, TickType_t wait)
 }
 BaseType_t xQueueReceive(QueueHandle_t queue, void *item, TickType_t wait)
 {
-    (void)wait;
     mock_queue_t *q = queue;
-    if (q->count == 0) return 0;
+    if (q->count == 0) { ticks += wait; return 0; }   // a real empty wait lets time pass
     memcpy(item, q->items[0], q->size);
     --q->count;
     memmove(q->items[0], q->items[1], q->count * sizeof(q->items[0]));
@@ -161,14 +160,14 @@ static const sb_ctl_platform_t platform = {
     .set_probe_mode = set_probe_mode, .set_uart_baud = set_baud, .get_uart_baud = get_baud,
     .set_spi_cfg = set_spi_cfg, .get_board_status = board_status, .power_off_check = poweroff_check,
 };
+// main.c's heartbeat: protocol FF, len 0, through the send path's prepare step.
 static void send_idle(void)
 {
     ++idle_calls;
-    assert(sb_wire_write_header(idle_packet, sizeof(idle_packet),
-                                (uint8_t)sb_ble_control_get_protocol(), 0));
+    assert(sb_wire_write_header(idle_packet, sizeof(idle_packet), SB_BUS_NONE, 0));
     const sb_wire_status_t status = {.battery_pct = 57, .fpga_errors = 0x80,
                                      .mcu_errors = SB_MCU_ERROR_GAUGE};
-    assert(sb_wire_apply_status(idle_packet, sizeof(idle_packet), &status));
+    assert(sb_wire_prepare_notification(idle_packet, sizeof(idle_packet), sb_ble_control_has_protocol(), &status));
 }
 static void connect_client(void)
 {
@@ -259,9 +258,13 @@ static void test_modes_and_copy(void)
         assert(dma_buf[12] == (uint8_t)(crc >> 8) && dma_buf[13] == (uint8_t)crc);
         assert(last_notification_len == 3 && last_notification[0] == 0x82 && last_notification[1] == 0 && last_notification[2] == SB_CTL_ST_OK);
         assert(sb_ble_control_get_protocol() == (sb_bus_type_t)golden_modes[i]);
+        // Heartbeat after a selection too (contract 4, clarified 2026-11-01): protocol FF,
+        // len 0, MCU err = the real bits (GAUGE here), no longer the FF sentinel.
         const unsigned previous_idle = idle_calls;
         control_poll();
-        assert(idle_calls == previous_idle); // No empty defaults after a valid selection.
+        const uint8_t golden_selected_hb[] = {0x00, 0x00, 0x39, 0x80, SB_MCU_ERROR_GAUGE, 0xFF, 0x00};
+        assert(idle_calls == previous_idle + 1 &&
+               memcmp(idle_packet, golden_selected_hb, sizeof(golden_selected_hb)) == 0);
         assert(!sb_ble_control_reply_pending());
     }
     // The data characteristic is no longer a second control endpoint.
@@ -426,6 +429,51 @@ static void test_framed_commands_and_filter(void)
     assert(poweroff_calls == 1 && !sb_ble_control_has_protocol());
 }
 
+// Heartbeat timing: only after ~1 s with no notification on the data characteristic,
+// selected or not; every accepted notification restarts the period.
+static void test_heartbeat_timing(void)
+{
+    reconnect_client();
+    const TickType_t hb = CONTROL_HEARTBEAT_TICKS;
+    // First heartbeat ~1 s after connecting.
+    unsigned before = idle_calls;
+    TickType_t t0 = ticks;
+    control_poll();
+    assert(idle_calls == before + 1 && ticks - t0 == hb);
+    // Data flowing every 0.5 s: no heartbeat.
+    before = idle_calls;
+    for (int i = 0; i < 6; i++) {
+        ticks += hb / 2;
+        sb_ble_control_note_notification_sent();
+        control_heartbeat_if_due();
+    }
+    assert(idle_calls == before);
+    // The wait is what remains of the period, then exactly one heartbeat.
+    ticks += hb / 4;
+    assert(control_heartbeat_wait() == hb - hb / 4);
+    control_poll();
+    assert(idle_calls == before + 1);
+    // With a protocol selected the same rule holds.
+    uint8_t mode = SB_BUS_UART;
+    esp_ble_gatts_cb_param_t p = command_write(&mode);
+    write_event(&p); process_next();
+    assert(sb_ble_control_has_protocol());
+    sb_ble_control_note_notification_sent();
+    before = idle_calls;
+    ticks += hb - 1;
+    control_heartbeat_if_due();
+    assert(idle_calls == before);
+    ticks += 1;
+    control_heartbeat_if_due();
+    assert(idle_calls == before + 1 && idle_packet[4] == SB_MCU_ERROR_GAUGE && idle_packet[5] == 0xFF);
+    // Disconnected: never.
+    disconnect_client();
+    before = idle_calls;
+    ticks += 10 * hb;
+    control_heartbeat_if_due();
+    assert(idle_calls == before && control_heartbeat_wait() == CONTROL_IDLE_TICKS);
+}
+
 int main(void)
 {
     test_initialization(); puts("PASS initialization and allocation failures");
@@ -436,6 +484,7 @@ int main(void)
     test_spi_guards(); puts("PASS SPI argument guards");
     test_unselected_failures_and_payload(); puts("PASS FF defaults with empty or populated values, protocol selection and reconnect/failure handling");
     test_framed_commands_and_filter(); puts("PASS PR #3 framed commands, request IDs, filtering, pause persistence and ALL mode");
+    test_heartbeat_timing(); puts("PASS heartbeat after ~1 s without a notification, selected or not; MCU err FF only unselected");
     vQueueDelete(s_queue);
     return 0;
 }

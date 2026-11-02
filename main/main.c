@@ -284,8 +284,8 @@ bool sb_ble_send_data_stream(const uint8_t *data, size_t len)
     // protocol before it is masked as FF for the initial no-protocol state.
     if (!sb_ble_control_forward_allowed(data, len)) return true;
     if (notify_congested) return false;
-    // The empty unselected heartbeat fits the default ATT MTU. Captured values
-    // stream before selection too, subject to the normal payload/MTU limits.
+    // The empty heartbeat fits the default ATT MTU. Captured values stream before
+    // selection too, subject to the normal payload/MTU limits.
     const bool empty_default = data[SB_WIRE_PROTOCOL_OFFSET] == SB_BUS_NONE &&
                                len == SB_WIRE_HEADER_LEN;
     if (!empty_default && !sb_ble_stream_ready()) {
@@ -309,8 +309,8 @@ bool sb_ble_send_data_stream(const uint8_t *data, size_t len)
         return false;
     }
 
-    // Apply status and mask protocol as FF until the app selects one. Length and
-    // values remain intact; keep the caller's frame unchanged for retries.
+    // Apply status; MCU err FF until the app selects a protocol (the protocol byte stays
+    // real). Keep the caller's frame unchanged for retries.
     memcpy(packet, data, len);
     const sb_wire_status_t status = sb_current_wire_status();
     if (!sb_wire_prepare_notification(packet, len, sb_ble_control_has_protocol(), &status)) {
@@ -329,10 +329,16 @@ bool sb_ble_send_data_stream(const uint8_t *data, size_t len)
     }
     const bool sent = sb_wire_send_with_seq(packet, len, &s_seq, ble_notify_tx, NULL);
     xSemaphoreGive(s_seq_mutex);
+    if (sent) {
+        sb_ble_control_note_notification_sent();   // restarts the ~1 s heartbeat period
+    }
     return sent;
 }
 
-static void sb_ble_send_no_protocol(void)
+// Heartbeat (contract section 4): protocol FF, len 0, sent by the control worker when
+// nothing went out for ~1 s, selected or not. sb_wire_prepare_notification() sets MCU err
+// FF while no protocol is selected, else the current MCU error bits.
+static void sb_ble_send_heartbeat(void)
 {
     uint8_t packet[SB_WIRE_HEADER_LEN];
     if (sb_wire_write_header(packet, sizeof(packet), SB_BUS_NONE, 0u)) {
@@ -575,7 +581,7 @@ static void app_main_original_backup(void)
     };
     sb_stream_manager_init(&output);
     (void)sb_stream_manager_select(SB_BUS_SPI);
-    ESP_ERROR_CHECK(sb_ble_control_init(&control_platform, sb_ble_send_no_protocol, control_poweroff));
+    ESP_ERROR_CHECK(sb_ble_control_init(&control_platform, sb_ble_send_heartbeat, control_poweroff));
 
     // Battery/link statistics travel in each data packet's status prefix.
     const sbb_report_sink_t power_hooks = {

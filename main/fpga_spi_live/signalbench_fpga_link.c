@@ -185,3 +185,13 @@ sb_fpga_link_result_t sb_fpga_link_process(sb_fpga_link_t *link, const uint8_t *
     }
     return SB_FPGA_LINK_OK;
 }
+
+sb_fpga_link_result_t sb_fpga_link_peek(const sb_fpga_link_t *link, const uint8_t *rx, size_t read_len,
+                                        sb_fpga_link_frame_t *frame)
+{
+    if (link == NULL || rx == NULL) {
+        return SB_FPGA_LINK_BAD_SYNC;
+    }
+    sb_fpga_link_t scratch = *link;   // process() on a copy: the real link never moves
+    return sb_fpga_link_process(&scratch, rx, read_len, frame);
+}
