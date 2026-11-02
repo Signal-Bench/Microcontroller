@@ -88,7 +88,8 @@ static void check_file(const char *path) {
             continue;
         }
         if (line[0] == 'R') {
-            ADV_CHECK(n >= 3 && n <= 14, "%s:%d: reply length %zu (3-14)", path, ln, n);
+            /* 0D GET_CAPTURE_STATUS success is 3 + 12 data bytes (lead decision: STATUS, REC_BYTES, ERR_CNT). */
+            ADV_CHECK(n >= 3 && n <= 15, "%s:%d: reply length %zu (3-15)", path, ln, n);
             if (nlastc >= 2 && n >= 2)
                 ADV_CHECK(b[0] == (lastc[0] | 0x80) && b[1] == lastc[1], "%s:%d: reply %02X %02X does not match command %02X %02X",
                           path, ln, b[0], b[1], lastc[0], lastc[1]);
