@@ -15,6 +15,8 @@ It uses ESP32's Bluetooth controller and Bluedroid host stack.
 
 App-side frame decoding reference:
 
+- See [docs/STATUS_DISPLAY.md](docs/STATUS_DISPLAY.md) for the NHD-2.4-240320CF-BSXV-F status screen, board routing, configuration and preview.
+
 - See [docs/STATUS_TLV_PACKET_FORMAT.md](docs/STATUS_TLV_PACKET_FORMAT.md) for the five-byte header and per-protocol payloads, including CAN/UART record metadata.
 
 - See [docs/BLE_CONTROL_PROTOCOL.md](docs/BLE_CONTROL_PROTOCOL.md) for app-to-FPGA protocol selection over BLE and MOSI while streaming.

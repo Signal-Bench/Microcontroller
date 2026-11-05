@@ -13,6 +13,45 @@ menu "Example 'GATT SERVER' Config"
 
 endmenu
 
+menu "SignalBench status display"
+
+    config SIGNALBENCH_DISPLAY_ENABLE
+        bool "Enable NHD-2.4-240320CF-BSXV-F status display"
+        depends on SIGNALBENCH_SPI_LIVE_FPGA && IDF_TARGET_ESP32H2
+        default y if SIGNALBENCH_FPGA_SPI_PIN_PROFILE_BOARD
+        help
+            Drive the ST7789VI TFT in 4-wire SPI mode (IM0 low, IM1 high).
+            Uses the existing board pin definitions and FPGA SPI host. On the
+            repaired board, FPGA gateware must forward MOSI to the LCD net
+            during display transactions, even with the FPGA CS inactive.
+            GPIO26 remains configured by the existing FPGA driver.
+            The DEVKIT profile conflicts with LCD_BL and is rejected at startup.
+
+    config SIGNALBENCH_DISPLAY_SPI_CLOCK_HZ
+        int "Display SPI clock frequency"
+        depends on SIGNALBENCH_DISPLAY_ENABLE
+        range 100000 3000000
+        default 1000000
+        help
+            Start at 1 MHz to allow for the FPGA MOSI forwarding path. Display
+            updates release the shared bus after each scanline.
+
+    config SIGNALBENCH_DISPLAY_REFRESH_MS
+        int "Status display refresh interval (milliseconds)"
+        depends on SIGNALBENCH_DISPLAY_ENABLE
+        range 250 5000
+        default 500
+        help
+            Delay between status snapshots. Only changed fields are redrawn;
+            SPI transfer time is additional. Updates do not require FPGA data.
+
+    config SIGNALBENCH_DISPLAY_ROTATE_180
+        bool "Rotate the portrait display by 180 degrees"
+        depends on SIGNALBENCH_DISPLAY_ENABLE
+        default n
+
+endmenu
+
 menu "SignalBench FPGA SPI Live Bring-up"
 
     config SIGNALBENCH_SPI_LIVE_FPGA

@@ -25,6 +25,7 @@
 #include "fpga_spi_live/signalbench_link_records.h"
 #include "fpga_spi_live/signalbench_fpga_spi_live.h"
 #include "signalbench_wire_format.h"
+#include "signalbench_display.h"
 
 #ifndef CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX
 #define CONFIG_SIGNALBENCH_FPGA_SPI_CONSOLE_OUTPUT_RAW_HEX 0
@@ -236,6 +237,18 @@ static sb_wire_status_t sb_current_wire_status(void)
         status.mcu_errors |= SB_MCU_ERROR_BLE;
     }
     return status;
+}
+
+static void sb_display_snapshot(sb_display_status_t *out)
+{
+    const sb_wire_status_t wire = sb_current_wire_status();
+    *out = (sb_display_status_t){
+        .battery_pct = wire.battery_pct,
+        .connected = atomic_load_explicit(&is_connected, memory_order_relaxed),
+        .protocol = sb_ble_control_get_protocol(),
+        .fpga_errors = wire.fpga_errors,
+        .mcu_errors = sb_ble_control_has_protocol() ? wire.mcu_errors : SB_MCU_ERROR_NO_PROTOCOL,
+    };
 }
 
 bool sb_ble_send_data_stream(const uint8_t *data, size_t len)
@@ -553,9 +566,14 @@ static void app_main_original_backup(void)
         .is_ready = sb_ble_stream_ready,
         .max_len = sb_ble_max_payload,
     };
+    ESP_ERROR_CHECK(sb_ble_control_init(&control_platform, sb_ble_send_no_protocol, control_poweroff));
+    // Configure the shared SPI bus before the FPGA task can initialize it.
+    const esp_err_t display_err = sb_display_start(sb_display_snapshot);
+    if (display_err != ESP_OK) {
+        ESP_LOGW(CONN_TAG, "status display unavailable: %s", esp_err_to_name(display_err));
+    }
     sb_stream_manager_init(&output);
     (void)sb_stream_manager_select(SB_BUS_SPI);
-    ESP_ERROR_CHECK(sb_ble_control_init(&control_platform, sb_ble_send_no_protocol, control_poweroff));
 
     // Battery/link statistics travel in each data packet's status prefix.
     const sbb_report_sink_t power_hooks = {

@@ -1,7 +1,11 @@
 #pragma once
 
 #include "driver/gpio.h"
+#include "driver/spi_master.h"
 #include "sdkconfig.h"
+
+// One SPI host shared by the FPGA and the write-only TFT device.
+#define SB_FPGA_SPI_HOST           SPI2_HOST
 
 #define SB_PIN_I2C_SCL             GPIO_NUM_0
 #define SB_PIN_I2C_SDA             GPIO_NUM_1
