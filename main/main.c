@@ -242,12 +242,21 @@ static sb_wire_status_t sb_current_wire_status(void)
 static void sb_display_snapshot(sb_display_status_t *out)
 {
     const sb_wire_status_t wire = sb_current_wire_status();
+    sbb_snapshot_t board;
+    const bool board_ok = sbb_get_snapshot(&board) == ESP_OK;
     *out = (sb_display_status_t){
         .battery_pct = wire.battery_pct,
+        .charging = board_ok && board.exp_valid && board.charging,
         .connected = atomic_load_explicit(&is_connected, memory_order_relaxed),
-        .protocol = sb_ble_control_get_protocol(),
+        .protocol = sb_ble_control_has_protocol() ? sb_ble_control_get_protocol() : SB_BUS_NONE,
         .fpga_errors = wire.fpga_errors,
-        .mcu_errors = sb_ble_control_has_protocol() ? wire.mcu_errors : SB_MCU_ERROR_NO_PROTOCOL,
+        // The real flags, not the BLE header's FF "no protocol" sentinel: the
+        // screen shows the protocol state itself, and gauge/charger faults
+        // matter before a protocol is chosen.
+        .mcu_errors = wire.mcu_errors,
+#if CONFIG_SIGNALBENCH_SPI_LIVE_FPGA
+        .uart_src = sb_fpga_spi_live_uart_src(),
+#endif
     };
 }
 

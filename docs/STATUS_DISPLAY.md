@@ -6,46 +6,83 @@ IM1 (pin 15) HIGH. Backlight control uses the existing board circuit.
 Panel reference: [Newhaven datasheet](https://newhavendisplay.com/content/specs/NHD-2.4-240320CF-BSXV-F.pdf).
 
 ```text
-+------------------------------+
-| BAT:95%            CONNECTED |
-|                              |
-|           PROTOCOL           |
-|                              |
-|             CAN              |
-|                              |
-| FPGA:0X00           MCU:0X00 |
-+------------------------------+
++--------------------------------------------+
+| [###] 87% (bolt)            (bt) Connected |
+| [icon] CAN                                 |
+|        Controller Area Network             |
+|       (11)     (15)     (16)               |
+|        GND     CAN L    CAN H              |
+|     (ok) No errors   /   red error panel   |
++--------------------------------------------+
 ```
 
-- Top left: current fuel-gauge percentage; `BAT:--%` when unavailable. At 20%
-  and below the value is amber.
-- Top right: `CONNECTED` for an active BLE connection, otherwise `OFFLINE`.
+The panel is mounted sideways: 320x240 landscape. The driver uses MADCTL MV|MX, upright on board 2
+(checked 2026-11-12: MV alone was flipped top-to-bottom, MV|MX|MY mirrored left-to-right,
+MV|MY upside down). `SIGNALBENCH_DISPLAY_ROTATE_180` (default off) selects MV|MY, the same image
+turned 180 degrees.
+
+- Top left: battery glyph filled to the fuel-gauge percentage, then the number.
+  Fill and text turn amber at 20% and red at 10%. `--%` with a grey outline
+  when the gauge is unavailable (never a false 0%). An amber bolt follows the
+  number while the BQ24232 reports charging.
+- Top right: Bluetooth icon and `Connected` / `Offline` for the BLE link.
   Notification subscription is independent of this indicator.
-- Center: the app-selected I2C, SPI, DIO, CAN or UART protocol, or `NONE` before
-  selection. A protocol retained by the FPGA across a BLE reconnect stays shown.
-- Bottom corners: FPGA and MCU error bytes in hexadecimal, green for zero and
-  amber otherwise. Values come from the same status snapshot as BLE packets.
-  MCU `FF` means no protocol selected; unknown FPGA status uses its existing
-  `80` flag. These values are not fabricated healthy status.
+- Centre: the app-selected protocol, drawn with the **same Material icon and
+  colour as the app's protocol-select pager** (`DashboardScreen.kt`): I2C
+  `SettingsInputComponent`, SPI `Memory`, Digital IO `ToggleOn`, CAN
+  `DirectionsCar`, UART `Terminal`. The colours are the app's static dark
+  scheme; phones on Android 12+ with dynamic colour show wallpaper-derived
+  shades for SPI, DIO and CAN instead. The icon (64 px) sits on the left with
+  the name and a one-line subtitle beside it.
+- Under it, the probes to connect for that protocol, as numbered chips in
+  header order with the signal name below. **Probe numbers count the P1
+  header from the left: probe n = P1.(17 - n)**, so P1.16 is probe 1 and
+  P1.1 (CAN-H) is probe 16. This is the reverse of the schematic's
+  PROBE1..8 names (PROBE1 = P1.9 = probe 8 here). From the V5 gateware
+  (`v5_core.v`, `signalbench_v5.pcf`, IDCn = P1.(8+n)) and the live netlist:
 
-## Board wiring and repaired MOSI path
+  | Protocol | Probes |
+  |---|---|
+  | I2C | 5 SCL, 8 SDA |
+  | SPI | 4 CS, 5 SCK, 6 MISO, 8 MOSI |
+  | Digital IO | 1-6 and 8; probe 7 (P1.10, IDC2) is drawn hollow "off": V5's PLL takes its FPGA pin |
+  | CAN | 15 CAN-L, 16 CAN-H |
+  | UART RS-232 | 9 TX (P1.8), 10 RX (P1.7) |
+  | UART RS-485 | 13 B, 14 A |
+  | UART TTL | 6 TX, 8 RX |
+  | Ground | 11 and 12 (P1.6, P1.5); every protocol shows 11 |
 
-`main/fpga_spi_live/signalbench_board_pins.h` is the source of truth. No GPIO
-numbers from an external pin table are substituted. LCD CS, DC, reset and
-backlight use `SB_PIN_LCD_CS`, `SB_PIN_LCD_DC`, `SB_PIN_LCD_RST` and
-`SB_PIN_LCD_BL`. Clock and data use the FPGA's existing SPI host and routing.
+  The UART set follows the app's UART source (FPGA `UART_SRC`, read through
+  `sb_fpga_spi_live_uart_src()`); changing it redraws only this region. Before a selection the screen shows `Idle` with a
+  hand icon. The background carries the protocol tint, as the app
+  page does (15% at the top, 5% at the bottom), ordered-dithered to RGB565.
+- Bottom: `No errors` with a green check, or a red panel naming the set flags
+  of the FPGA and MCU error bytes (one line each, most important first, `+N`
+  for the rest). Labels and bit meanings are in `STATUS_TLV_PACKET_FORMAT.md`
+  ("Error indicators"). The MCU byte is passed through unmasked even with no
+  protocol selected, so gauge/charger faults show; its whole-byte `FF` BLE
+  sentinel is never drawn as flags. FPGA `01`, `08` and `20` are sticky since
+  boot, so the panel stays red after one of those until reboot.
 
-The BOARD profile keeps MCU MOSI on GPIO22 and leaves GPIO26 as the existing
-input with a pull-down. The display driver does not reconfigure GPIO26. On the
-F1 repair, the loaded FPGA gateware must forward MOSI onto the LCD data net at
-J5.8 **while FPGA CS is HIGH**, including display commands and pixel transfers.
-The MCU cannot verify this electrical path through its write-only LCD driver.
-An FPGA image that gates forwarding on its own CS will not work for the TFT.
+Icons (Material Icons) and text (Roboto) are 4-bit anti-aliased bitmaps
+generated by `tools/display_assets/gen_display_assets.py` into
+`main/signalbench_display_assets.c` (~72 KB flash). Both are Apache-2.0.
+
+## Board wiring
+
+`main/fpga_spi_live/signalbench_board_pins.h` is the source of truth. LCD CS,
+DC, reset and backlight use `SB_PIN_LCD_CS`, `SB_PIN_LCD_DC`, `SB_PIN_LCD_RST`
+and `SB_PIN_LCD_BL`; clock and data share the FPGA's SPI host.
+
+**Board 2 MOSI (2026-11-12):** the LCD MOSI trace is broken, so the MCU MOSI
+net (GPIO22, the old FPGA_IRQn net since the F1 rework) is jumpered from the
+R76 pad to the LCD MOSI line. The MCU therefore drives the panel directly; no
+FPGA forwarding is needed. The V5 gateware reads MOSI on pin 48 only when its
+own CS is low and leaves pin 18 (the LCD MOSI net) unassigned, so nothing else
+drives that line. A gateware build that drives pin 18 would fight the jumper.
 
 Panel pins are 8 MOSI, 10 SCLK, 11 D/C, 12 /CS and 13 /RES. Panel MISO is not
-used; no display reads are issued onto the FPGA's MISO connection. Backlight
-control uses the existing transistor through `SB_PIN_LCD_BL`, not a GPIO
-supplying LED current. The panel's backlight rating is 100 mA nominal.
+used. Backlight control uses the existing transistor through `SB_PIN_LCD_BL`.
 
 ## Configuration and startup
 
@@ -60,27 +97,30 @@ rejects the display before touching those GPIOs; BLE/FPGA setup continues.
 BOARD also requires the existing USB-pad reclaim setting and UART console.
 
 - `CONFIG_SIGNALBENCH_DISPLAY_ENABLE`: start the display task.
-- `CONFIG_SIGNALBENCH_DISPLAY_SPI_CLOCK_HZ`: defaults to 1 MHz for the FPGA
-  forwarding path.
+- `CONFIG_SIGNALBENCH_DISPLAY_SPI_CLOCK_HZ`: defaults to 1 MHz, conservative for the
+  hand-wired MOSI jumper.
 - `CONFIG_SIGNALBENCH_DISPLAY_REFRESH_MS`: defaults to 500 ms between snapshots.
   Drawing time is additional. Updates continue without captured packets.
-- `CONFIG_SIGNALBENCH_DISPLAY_ROTATE_180`: rotate the portrait screen if needed.
+- `CONFIG_SIGNALBENCH_DISPLAY_ROTATE_180` (default off): turns the screen 180 degrees (MV|MY instead of MV|MX).
 
 The shared bus is initialized before the FPGA task starts. The display is a
 separate SPI device with its own CS, using ESP-IDF's ST7789 and SPI panel driver.
-The low-priority display task sends at most one scanline (480 bytes) at a time,
+The low-priority display task sends at most one scanline (640 bytes) at a time,
 waits for DMA completion before reusing the buffer, releases the bus and yields
 between rows. After the initial screen clear, it only redraws fields whose text
 or color changed. A failed update is retried without advancing the cached state.
 Backlight stays off until the first complete screen has been drawn.
 
 No full framebuffer, LVGL dependency or changes to the BLE packet/heartbeat
-format are required. Drawing uses a built-in text font and one 480-byte scanline.
+format are required. Drawing uses one 320-pixel scanline. A protocol change
+repaints the whole screen (the tint changes); at 1 MHz with one tick between
+rows that is roughly 3.6 s. Battery, link and error changes repaint only their
+region (40, 40 and 64 rows).
 
 ## Verification
 
 ```shell
-python main/display_tests/run_tests.py --preview build/display-preview.png
+python main/display_tests/run_tests.py --preview build/display_previews
 idf.py build
 ```
 
@@ -96,7 +136,7 @@ order, all protocols, missing battery data, incremental updates, text erasure,
 unchanged frames and recovery after transfer failure. The PNG is generated from
 that renderer's RGB565 output, without a separate mock layout.
 
-On hardware, confirm mode straps and MOSI forwarding, then check battery updates
+On hardware, confirm mode straps, the MOSI jumper and orientation, then check battery updates
 with no FPGA records, BLE connect/disconnect, protocol selection, error changes,
 orientation and FPGA stream integrity during screen updates. A successful SPI
 write cannot prove that a disconnected or incorrectly strapped panel received it.

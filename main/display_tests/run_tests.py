@@ -1,4 +1,4 @@
-"""Build/run the status renderer tests; optionally export the actual screen as PNG."""
+"""Build/run the status renderer tests; optionally export every preview state as PNG."""
 import argparse
 import os
 from pathlib import Path
@@ -24,18 +24,22 @@ def compiler_command():
     raise SystemExit("No host C compiler found; set CC or use gcc, clang, or Zig.")
 
 
-def write_png(raw_path, output_path):
+def write_png(raw_path, output_path, scale=1):
     raw = raw_path.read_bytes()
-    width, height = 240, 320
+    width, height = 320, 240
     assert len(raw) == width * height * 2
     rows = bytearray()
     for y in range(height):
-        rows.append(0)  # PNG filter: none
+        line = bytearray()
         for x in range(width):
             offset = (y * width + x) * 2
             value = (raw[offset] << 8) | raw[offset + 1]
-            rows.extend((((value >> 11) & 31) * 255 // 31,
-                         ((value >> 5) & 63) * 255 // 63, (value & 31) * 255 // 31))
+            line.extend((((value >> 11) & 31) * 255 // 31,
+                         ((value >> 5) & 63) * 255 // 63, (value & 31) * 255 // 31) * scale)
+        for _ in range(scale):
+            rows.append(0)  # PNG filter: none
+            rows.extend(line)
+    width, height = width * scale, height * scale
 
     def chunk(kind, data):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
@@ -49,7 +53,8 @@ def write_png(raw_path, output_path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--preview", type=Path, help="Write a PNG rendered by the production C code.")
+    parser.add_argument("--preview", type=Path, metavar="DIR",
+                        help="Write one PNG per preview state (1x and 3x), rendered by the production C code.")
     args = parser.parse_args()
     output_dir = ROOT / "build/display_tests"
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -57,12 +62,16 @@ def main():
     command = compiler_command() + ["-std=c11", "-Wall", "-Wextra", "-Werror", "-g",
                                     "-I", str(ROOT / "main"),
                                     str(ROOT / "main/display_tests/test_display.c"),
-                                    str(ROOT / "main/signalbench_display_view.c"), "-o", str(executable)]
+                                    str(ROOT / "main/signalbench_display_view.c"),
+                                    str(ROOT / "main/signalbench_display_assets.c"), "-o", str(executable)]
     subprocess.run(command, check=True)
-    raw_path = output_dir / "preview.rgb565"
-    subprocess.run([str(executable)] + ([str(raw_path)] if args.preview else []), check=True)
+    raw_dir = output_dir / "raw"
+    raw_dir.mkdir(exist_ok=True)
+    subprocess.run([str(executable)] + ([str(raw_dir)] if args.preview else []), check=True)
     if args.preview:
-        write_png(raw_path, args.preview.resolve())
+        for raw_path in sorted(raw_dir.glob("*.rgb565")):
+            write_png(raw_path, args.preview.resolve() / f"{raw_path.stem}.png")
+            write_png(raw_path, args.preview.resolve() / "x3" / f"{raw_path.stem}.png", scale=3)
 
 
 if __name__ == "__main__":

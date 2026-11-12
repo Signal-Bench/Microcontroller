@@ -79,13 +79,17 @@ static esp_err_t init_panel(void)
         ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(s_io, settings[i].command,
                              settings[i].data, settings[i].length), TAG, "panel settings failed");
     }
-    // BGR + MY reproduces the manufacturer's portrait MADCTL value 0x88.
+    // Landscape, 320x240. Checked on board 2 (2026-11-12): MV alone was flipped
+    // top-to-bottom, MV|MX|MY mirrored left-to-right, MV|MY readable but upside
+    // down, and MV|MX upright. ROTATE_180 selects MV|MY (the same image turned
+    // 180 degrees) for a panel mounted the other way round.
 #if CONFIG_SIGNALBENCH_DISPLAY_ROTATE_180
     const bool rotate = true;
 #else
     const bool rotate = false;
 #endif
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_mirror(s_panel, rotate, !rotate), TAG, "orientation failed");
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_swap_xy(s_panel, true), TAG, "orientation failed");
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_mirror(s_panel, !rotate, rotate), TAG, "orientation failed");
     ESP_RETURN_ON_ERROR(esp_lcd_panel_invert_color(s_panel, false), TAG, "inversion setting failed");
     ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(s_panel, true), TAG, "display-on failed");
     return ESP_OK;
@@ -101,7 +105,7 @@ static bool write_rect(void *ctx, int x, int y, int width, int height,
     // transfers, including on an error path, before the scanline is reused.
     const esp_err_t drained = esp_lcd_panel_io_tx_param(s_io, -1, NULL, 0);
     // Release the bus between scanlines and let the higher-priority FPGA task
-    // run. A full-width row occupies only 480 bytes; updates use smaller rows.
+    // run. A full-width row occupies only 640 bytes; updates use smaller rows.
     vTaskDelay(1);
     return draw == ESP_OK && drained == ESP_OK;
 }
@@ -183,7 +187,7 @@ esp_err_t sb_display_start(sb_display_snapshot_fn snapshot)
         err = ESP_ERR_NO_MEM;
         goto fail;
     }
-    ESP_LOGI(TAG, "NHD-2.4-240320CF-BSXV-F: 240x320, SPI %u Hz, CS=%d DC=%d RST=%d BL=%d",
+    ESP_LOGI(TAG, "NHD-2.4-240320CF-BSXV-F: 320x240 landscape, SPI %u Hz, CS=%d DC=%d RST=%d BL=%d",
              (unsigned)CONFIG_SIGNALBENCH_DISPLAY_SPI_CLOCK_HZ, (int)SB_PIN_LCD_CS,
              (int)SB_PIN_LCD_DC, (int)SB_PIN_LCD_RST, (int)SB_PIN_LCD_BL);
     return ESP_OK;

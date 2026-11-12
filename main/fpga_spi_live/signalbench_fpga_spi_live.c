@@ -746,6 +746,17 @@ uint32_t sb_fpga_spi_live_uart_baud(void)
     return b;
 }
 
+uint8_t sb_fpga_spi_live_uart_src(void)
+{
+    if (!s_engine_ready) {
+        return SB_USRC_RS232;
+    }
+    engine_lock();
+    const uint32_t v = sb_fctl_want(&s_engine.ctl, SB_FREG_UART_SRC);
+    engine_unlock();
+    return (uint8_t)v;
+}
+
 // ---------------------------------------------------------------------------
 // Stream driver
 // ---------------------------------------------------------------------------

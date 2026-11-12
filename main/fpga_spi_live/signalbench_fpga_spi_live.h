@@ -30,7 +30,8 @@ bool sb_fpga_spi_live_get_error_indicators(uint8_t *fpga_errors, uint8_t *mcu_er
 sb_ctl_status_t sb_fpga_spi_live_command(const sb_ctl_cmd_t *cmd, uint8_t *data, size_t *data_len);
 
 // What the app asked for (survives BLE reconnects): protocol (SB_BUS_NONE if
-// none), STREAM_ENABLE, UART baud.
+// none), STREAM_ENABLE, UART baud, UART source (SB_USRC_*: 0 RS-232, 1 RS-485, 2 TTL probes).
 uint8_t sb_fpga_spi_live_protocol(void);
 bool sb_fpga_spi_live_stream_enabled(void);
 uint32_t sb_fpga_spi_live_uart_baud(void);
+uint8_t sb_fpga_spi_live_uart_src(void);

@@ -17,6 +17,7 @@ idf_component_register(
         "signalbench_ble_control_proto.c"
         "signalbench_display.c"
         "signalbench_display_view.c"
+        "signalbench_display_assets.c"
         "main.c"
     INCLUDE_DIRS "." "fpga_spi_live"
     PRIV_REQUIRES bt nvs_flash esp_driver_gpio esp_driver_spi esp_lcd hal signalbench_board
